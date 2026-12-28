@@ -32,3 +32,8 @@ description: When to use this skill.
 ```
 
 Keep each skill self-contained and short; put large examples under `skills/<name>/examples/`.
+
+## License
+
+`skills/blood/` is vendored from upstream Blood and is Copyright (c) 2026 Anomaly,
+licensed under the MIT License (<https://github.com/anomalyco/blood/blob/dev/LICENSE>).
