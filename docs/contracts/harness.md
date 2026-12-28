@@ -18,7 +18,7 @@
 ## Session journal events
 
 - Every event has `kind`, `text`, `reasoning`, `tool_calls`, `tool_call_id`, `command`, `exit_code`.
-- Kinds: `user`, `assistant`, `tool`, `meter`, `transcript_edit`.
+- Kinds: `user`, `assistant`, `tool`, `meter`, `transcript_edit`, `error`.
 - Assistant events also carry `prompt_tokens`, `completion_tokens`, `cached_tokens`, `elapsed_ms`.
 - Tool events also carry `elapsed_ms`, `output_path`.
 
@@ -26,7 +26,15 @@
 
 - `BashOutput`: exit code, timed_out flag, combined output, elapsed_ms, output_path.
 - Timeout exit code is 124; partial output is kept and saved; full output path is `<session-dir>/log/outputs/`.
-- `timeout_s` in the tool schema overrides the default `BLOOD_HARNESS_BASH_TIMEOUT_MS`.
+- `timeout_s` in the tool schema overrides the default `BLOOD_HARNESS_BASH_TIMEOUT_MS` and is clamped to 86400 seconds.
+- Unknown tool names and empty/malformed bash arguments return an error tool result and do not spawn bash.
+
+## Web endpoints and resilience
+
+- `GET /health` returns `200` with JSON `{"ok":true}`.
+- HTML responses include `Content-Security-Policy`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer` and `Cache-Control: no-store`.
+- Model requests retry network errors and HTTP 408/429/5xx up to three attempts total with short backoff; a final agent error is appended to the journal as an `error` event and rendered in the UI.
+- Web POST bodies over 1 MiB return 413.
 
 ## Prompt sections
 

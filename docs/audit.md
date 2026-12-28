@@ -27,3 +27,12 @@ Audit date: 2026-07-01 (local workspace).
 - A model that repeatedly edits its transcript can hit the 12-step cap before a final no-tool answer (observed once with a deliberately repetitive real prompt); existing limit, not a correctness bug.
 - Contract TZ NFR-02 uses "atomic text files" wording; transcript writes use direct text write and last_good rollback rather than fsync/rename atomicity. Tests cover broken/4xx rollback, not power loss.
 - Smoke uses a fake OpenAI endpoint; real-model path depends on external `http` stack (pre-alpha).
+
+
+## Hardening pass (task 04)
+
+- Added persisted `error` journal events rendered after reload; final agent errors return HTTP 500 and stay visible.
+- Unknown tool names and empty/malformed `bash` arguments now return an error tool result without spawning bash; `timeout_s` clamps at 86400 seconds.
+- Model requests retry network, 408, 429 and 5xx up to 3 attempts with 200/400 ms backoff; POST body capped at 1 MiB.
+- Added `GET /health` (`{"ok":true}`) and UI headers `Content-Security-Policy`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `Cache-Control: no-store`.
+- Two clean runs: check ok, lint 0 findings, 18 tests passed, build ok, fake smoke PASS (39 events, 11 meters, 4 edits, 1 error).

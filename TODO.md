@@ -15,3 +15,8 @@ Status: `[ ]` pending, `[-]` active, `[x]` done, `[!]` blocked.
 
 - [x] 03 bash parity, task context, named MCP config and UI events -- `tasks/03-bash-context.md` -- G1,G2 -> G3 -- `scenarios/bash.feature`, `scenarios/context.feature`, `scenarios/ui.feature`
   Bad paths: timeout keeps descendants, partial output lost, optional context leaks when absent, transcript-edit/meter missing in UI (`TZ.md §3 FR-09, FR-10, FR-11, FR-12`).
+
+## Stage P2 -- production hardening
+
+- [x] 04 Production hardening: persisted errors, tool validation, retries and health -- `tasks/04-hardening.md` -- G1,G2,G3 -> G4 -- `scenarios/hardening.feature`
+  Bad paths: unknown tool executes bash, final API error vanishes on reload, timeout_s overflows, transient 500 not retried or health/headers missing (`TZ.md §3 FR-07, FR-08, FR-09, FR-12`).

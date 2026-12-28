@@ -32,6 +32,7 @@ def write_transcript_command(content: str) -> str:
 
 class FakeModel(BaseHTTPRequestHandler):
     requests = []
+    retry_failed = False
     lock = threading.Lock()
 
     def log_message(self, fmt, *args):
@@ -55,11 +56,12 @@ class FakeModel(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(raw)
 
-        def tool_call(command):
+        def tool_call(command, name="bash", arguments=None):
+            args = arguments if arguments is not None else json.dumps({"command": command})
             return {
                 "id": "call_1",
                 "type": "function",
-                "function": {"name": "bash", "arguments": json.dumps({"command": command})},
+                "function": {"name": name, "arguments": args},
             }
 
         def assistant(content=None, calls=None, usage=True):
@@ -76,8 +78,24 @@ class FakeModel(BaseHTTPRequestHandler):
                 }
             return payload
 
-        if "MANUAL-FULL-BODY" in joined:
+        if "MANUAL-FULL-BODY" in joined and "manual-ok" not in joined:
             respond(assistant("manual-ok"))
+            return
+        if "fail case" in joined:
+            respond({"error": {"message": "bad request"}}, 400)
+            return
+        if "retry case" in joined and "retry-ok" not in joined:
+            if not FakeModel.retry_failed:
+                FakeModel.retry_failed = True
+                respond({"error": {"message": "temporary failure"}}, 500)
+            else:
+                respond(assistant("retry-ok"))
+            return
+        if "unknown-tool case" in joined and "unknown-tool-ok" not in joined:
+            if "unknown tool" in joined:
+                respond(assistant("unknown-tool-ok"))
+            else:
+                respond(assistant(None, [tool_call("", name="read", arguments="{}")]))
             return
         if "api-reject-marker" in joined:
             respond({"error": {"message": "rejected edit"}}, 400)
@@ -231,11 +249,48 @@ def main() -> int:
         assert "<project_instructions>" in ctx_system and "Context rule." in ctx_system, ctx_system
         assert "<mcp_servers>" in ctx_system and "mcp-client list npx -y fs-server" in ctx_system, ctx_system
 
+        # 6. Unknown tool and malformed arguments are rejected without execution.
+        send(port, "unknown-tool case")
+        wait_ready(port)
+        unknown_text = "\n".join(str(m.get("content") or "") for m in FakeModel.requests[-1]["messages"])
+        assert "unknown tool 'read'" in unknown_text and "unknown-tool-ok" in (
+            workdir / ".blood-harness" / "session.jsonl"
+        ).read_text(encoding="utf-8"), unknown_text
+
+        # 7. Transient 500 is retried and succeeds.
+        before_retry = len(FakeModel.requests)
+        send(port, "retry case")
+        wait_ready(port)
+        assert len(FakeModel.requests) >= before_retry + 2, "transient failure not retried"
+        assert '"text":"retry-ok"' in (workdir / ".blood-harness" / "session.jsonl").read_text(encoding="utf-8")
+
+        # 8. Health endpoint and security headers.
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=5) as res:
+            assert res.status == 200
+            assert res.headers.get_content_type() == "application/json"
+            assert json.loads(res.read().decode("utf-8")) == {"ok": True}
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=5) as res:
+            assert res.headers.get("X-Content-Type-Options") == "nosniff"
+            assert "default-src" in (res.headers.get("Content-Security-Policy") or "")
+            assert res.headers.get("Cache-Control") == "no-store"
+
+        # 9. Agent errors are persisted as journal events and rendered after reload.
+        data = urllib.parse.urlencode({"message": "fail case"}).encode("utf-8")
+        req = urllib.request.Request(f"http://127.0.0.1:{port}/", data=data, method="POST")
+        try:
+            urllib.request.urlopen(req, timeout=15)
+            raise AssertionError("fail case should return 500")
+        except urllib.error.HTTPError as exc:
+            assert exc.code == 500, exc.code
+            body = exc.read().decode("utf-8")
+            assert "model HTTP 400" in body, body
         journal = (workdir / ".blood-harness" / "session.jsonl").read_text(encoding="utf-8").splitlines()
         events = [json.loads(line) for line in journal if line.strip()]
         meters = [e for e in events if e.get("kind") == "meter"]
         edits = [e for e in events if e.get("kind") == "transcript_edit"]
+        errors = [e for e in events if e.get("kind") == "error"]
         assert meters, "no meter events"
+        assert errors and "model HTTP 400" in errors[-1]["text"], "persisted error event missing"
         assert all(e["text"].startswith("[harness] turn ") for e in meters)
         assert any("context " in e["text"] and "elapsed " in e["text"] for e in meters)
         assert edits, "no transcript edit events"
@@ -246,7 +301,8 @@ def main() -> int:
         assert "transcript" in page
         assert "<script" not in page
         assert "adopted model transcript edit" in page
-        print(f"PASS fake model smoke: {len(events)} journal events, {len(meters)} meters, {len(edits)} edits")
+        assert "class=\"error\"" in page and "model HTTP 400" in page
+        print(f"PASS fake model smoke: {len(events)} journal events, {len(meters)} meters, {len(edits)} edits, {len(errors)} errors")
         return 0
     finally:
         proc.terminate()

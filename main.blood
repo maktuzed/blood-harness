@@ -551,6 +551,10 @@ fn event_transcript_edit(text: str) -> str {
     "{\"kind\":\"transcript_edit\",\"text\":${json_str(text)},\"reasoning\":\"\",\"tool_calls\":[],\"tool_call_id\":\"\",\"command\":\"\",\"exit_code\":0}"
 }
 
+fn event_error(text: str) -> str {
+    "{\"kind\":\"error\",\"text\":${json_str(text)},\"reasoning\":\"\",\"tool_calls\":[],\"tool_call_id\":\"\",\"command\":\"\",\"exit_code\":0}"
+}
+
 fn count_events(lines: Vec<str>, kind: str) -> u64 {
     let count: u64 = 0
     for i in 0..lines.len() {
@@ -663,6 +667,12 @@ fn command_from_arguments(args: str) -> str {
     }
 }
 
+fn timeout_ms_from_seconds(seconds: u64) -> u64 {
+    if seconds == 0 { return 0 }
+    if seconds > 86400 { return 86_400_000 }
+    seconds * 1000
+}
+
 fn timeout_ms_from_arguments(args: str) -> u64 {
     let bytes: [u8] = args
     let c = std.json.Cursor.new(bytes)
@@ -672,7 +682,7 @@ fn timeout_ms_from_arguments(args: str) -> u64 {
         std.json.Bad { .. } => .None,
     }
     match res {
-        .Some(v) => v * 1000,
+        .Some(v) => timeout_ms_from_seconds(v),
         .None => 0,
     }
 }
@@ -760,7 +770,7 @@ fn model_error(message: str, status: u16) -> ModelResult {
     }
 }
 
-fn model_request_error(cfg: Config, body: str) -> ModelResult needs { http.Client } {
+fn model_request_once(cfg: Config, body: str) -> ModelResult needs { http.Client } {
     let url = join_url(cfg.base_url, "chat/completions")
     let req = http.ClientRequest.post(url)
     let req = req.with_header("Content-Type", "application/json") catch {
@@ -790,6 +800,18 @@ fn model_request_error(cfg: Config, body: str) -> ModelResult needs { http.Clien
     }
     let usage = parse_usage(text)
     ModelResult { ok: true, turn, error: "", http_status: res.status, usage }
+}
+
+fn model_request_error(cfg: Config, body: str) -> ModelResult needs { http.Client, std.sys.Clock } {
+    let attempt: u64 = 0
+    loop {
+        let res = model_request_once(cfg, body)
+        if res.ok { return res }
+        let transient = res.http_status == 0 || res.http_status == 408 || res.http_status == 429 || res.http_status >= 500
+        if !transient || attempt >= 2 { return res }
+        attempt += 1
+        std.time.sleep(std.time.millis((attempt * 200).to_i64()))
+    }
 }
 
 fn exit_code_of(exit: std.sys.Exit) -> i64 {
@@ -974,7 +996,25 @@ fn run_agent(cfg: Config, initial_msgs: Vec<str>, mut lines: Vec<str>) -> Result
             let id = if tc.id.is_empty() { "call_${base_id + i}" } else { tc.id.clone() }
             let timeout = if tc.timeout_ms > 0 { tc.timeout_ms } else { cfg.bash_timeout_ms }
             let out_path = "${outputs_dir(cfg)}/t${turn_no}_c${i}.txt"
-            let out = run_bash(tc.command, timeout, cfg.cwd, out_path)
+            let out = if tc.name != "bash" {
+                BashOutput {
+                    exit_code: -1,
+                    output: "unknown tool '${tc.name}': only bash is available",
+                    timed_out: false,
+                    elapsed_ms: 0,
+                    output_path: "",
+                }
+            } else if tc.command.trim().is_empty() {
+                BashOutput {
+                    exit_code: -1,
+                    output: "invalid bash arguments: command must be a non-empty string in JSON",
+                    timed_out: false,
+                    elapsed_ms: 0,
+                    output_path: "",
+                }
+            } else {
+                run_bash(tc.command, timeout, cfg.cwd, out_path)
+            }
             let out_text = bash_result_text(out)
             tool_msgs.push(tool_message_json(id, out_text))
             tool_events.push(event_tool_full(id, tc.command, out_text, out.exit_code, out.elapsed_ms.to_i64(), out.output_path))
@@ -1096,6 +1136,9 @@ fn render_event(line: str) -> str {
     if kind == "transcript_edit" {
         return "<article class=\"note\"><span class=\"label\">transcript</span><pre>${html_escape(text)}</pre></article>"
     }
+    if kind == "error" {
+        return "<article class=\"error\"><span class=\"label\">error</span><pre>${html_escape(text)}</pre></article>"
+    }
     ""
 }
 
@@ -1112,16 +1155,32 @@ fn render_page(cfg: Config, lines: Vec<str>, error: str) -> str {
     return "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n<title>blood-harness</title>\n<style>${PAGE_STYLE}</style>\n</head>\n<body>\n<header><h1>blood-harness · $model</h1><form method=\"post\" action=\"/reset\"><button type=\"submit\">new</button></form></header>\n<main>\n$error_html$body\n</main>\n<form class=\"composer\" method=\"post\" action=\"/\"><textarea name=\"message\" required autofocus placeholder=\"ask the model...\"></textarea><button type=\"submit\">send</button></form>\n</body>\n</html>\n"
 }
 
+fn ui_headers(move res: http.Response) -> http.Response {
+    res
+        .with_header("X-Content-Type-Options", "nosniff")
+        .with_header("Referrer-Policy", "no-referrer")
+        .with_header("Cache-Control", "no-store")
+        .with_header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'")
+}
+
 fn html_response(move page: str) -> http.Response {
-    http.Response.text(200, move page).with_content_type("text/html; charset=utf-8")
+    ui_headers(move http.Response.text(200, move page).with_content_type("text/html; charset=utf-8"))
 }
 
 fn html_response_status(status: u16, move page: str) -> http.Response {
-    http.Response.text(status, move page).with_content_type("text/html; charset=utf-8")
+    ui_headers(move http.Response.text(status, move page).with_content_type("text/html; charset=utf-8"))
 }
 
 fn redirect_home() -> http.Response {
-    http.Response.empty(303).with_header("Location", "/")
+    http.Response.empty(303)
+        .with_header("Location", "/")
+        .with_header("Cache-Control", "no-store")
+}
+
+fn health_response() -> http.Response {
+    http.Response.text(200, "{\"ok\":true}")
+        .with_content_type("application/json; charset=utf-8")
+        .with_header("Cache-Control", "no-store")
 }
 
 fn reset_conversation(cfg: Config) -> Result<(), str> needs { std.sys.Fs } {
@@ -1141,7 +1200,11 @@ fn reset_conversation(cfg: Config) -> Result<(), str> needs { std.sys.Fs } {
 }
 
 fn handle_post(req: http.Request, cfg: Config) -> http.Response needs { std.sys.Fs, std.sys.Process, std.sys.Clock, http.Client } {
-    let body = std.text.from_utf8_slice(req.body_bytes()) catch {
+    let raw_body = req.body_bytes()
+    if raw_body.len() > 1_048_576 {
+        return http.Response.text(413, "request body too large")
+    }
+    let body = std.text.from_utf8_slice(raw_body) catch {
         std.Malformed { .. } => return http.Response.text(400, "bad form body"),
     }
     let pairs = http.Form.parse(body)
@@ -1197,7 +1260,13 @@ fn handle_post(req: http.Request, cfg: Config) -> http.Response needs { std.sys.
         .Ok(_) => (),
     }
     match run_agent(cfg, msgs, mut lines) {
-        .Err(e) => html_response(move render_page(cfg, load_lines(cfg.session_path), e)),
+        .Err(e) => {
+            let err_lines = load_lines(cfg.session_path)
+            match append_line(cfg.session_path, mut err_lines, event_error(e)) {
+                .Ok(_) => html_response_status(500, render_page(cfg, load_lines(cfg.session_path), "")),
+                .Err(_) => html_response_status(500, render_page(cfg, load_lines(cfg.session_path), e)),
+            }
+        }
         .Ok(_) => redirect_home(),
     }
 }
@@ -1213,6 +1282,7 @@ layer HarnessApp: http.App needs { std.sys.Fs, std.sys.Env, std.sys.Process, std
         b.add(http.Method.Get, "/", 0)?
         b.add(http.Method.Post, "/", 1)?
         b.add(http.Method.Post, "/reset", 2)?
+        b.add(http.Method.Get, "/health", 3)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {
@@ -1227,6 +1297,7 @@ layer HarnessApp: http.App needs { std.sys.Fs, std.sys.Env, std.sys.Process, std
                     .Ok(_) => redirect_home(),
                 }
             }
+            3 => health_response(),
             _ => http.Response.empty(404),
         }
     }
@@ -1284,16 +1355,24 @@ fn mcp_serve() -> u8 needs { std.sys.Stdio, std.sys.Process, std.sys.Env, std.sy
                     let out = match try call.decode<BashArgs>() {
                         .Ok(args) => {
                             let timeout = match args.timeout_s {
-                                .Some(v) => v * 1000,
+                                .Some(v) => timeout_ms_from_seconds(v),
                                 .None => match args.timeout_ms {
                                     .Some(v) => v,
                                     .None => cfg.bash_timeout_ms,
                                 },
                             }
+                            let command_ok = !args.command.trim().is_empty()
+                            let out_text = if !command_ok {
+                                "exit_code: -1\ntimed_out: false\nelapsed_ms: 0\noutput_path: \noutput:\ninvalid bash arguments: command must be non-empty"
+                            } else { "" }
                             let out_path = "${outputs_dir(cfg)}/mcp-${out_index}.txt"
                             out_index += 1
-                            let result = run_bash(args.command, timeout, cfg.cwd, out_path)
-                            let text = bash_result_text(result)
+                            let text = if !command_ok {
+                                out_text
+                            } else {
+                                let result = run_bash(args.command, timeout, cfg.cwd, out_path)
+                                bash_result_text(result)
+                            }
                             mcp.Tool.Result.text(move text)
                         }
                         .Err(bad) => mcp.Tool.Result.error(bad.format()),
@@ -1837,4 +1916,24 @@ test "run_bash timeout keeps partial output and kills group" {
         let text = std.sys.Fs.read_text(out_path) catch { err => fail err }
         assert text.contains("start")
     }
+}
+
+
+test "timeout seconds clamp and invalid zero" {
+    assert timeout_ms_from_seconds(0) == 0
+    assert timeout_ms_from_seconds(2) == 2000
+    assert timeout_ms_from_seconds(999999) == 86_400_000
+    let huge = timeout_ms_from_arguments("{\"timeout_s\":999999}")
+    assert huge == 86_400_000
+    let none = timeout_ms_from_arguments("{}")
+    assert none == 0
+}
+
+test "error event renders in journal UI" {
+    let line = event_error("model HTTP 400: bad request")
+    assert event_str(line, "kind") == "error"
+    assert event_str(line, "text") == "model HTTP 400: bad request"
+    let html = render_event(line)
+    assert html.contains("class=\"error\"")
+    assert html.contains("model HTTP 400")
 }

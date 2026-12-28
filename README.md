@@ -4,7 +4,7 @@
 
 - **Один инструмент:** `bash`.
 - **Чёрно-белый веб-интерфейс:** серверный HTML + обычный CSS, без JavaScript-фреймворков.
-- **Append-only журнал:** `.blood-harness/session.jsonl` хранит историю для UI (`user`, `assistant`, `tool`, `meter`, `transcript_edit`).
+- **Append-only журнал:** `.blood-harness/session.jsonl` хранит историю для UI (`user`, `assistant`, `tool`, `meter`, `transcript_edit`, `error`). Ошибки агента сохраняются в журнале и видны после перезагрузки страницы.
 - **Редактируемый моделью контекст:** `.blood-harness/transcript.json` пишет харнесс, а модель может менять его через `bash`; изменённая валидная версия отправляется следующим запросом, а сломанный JSON или правка, отклонённая API, откатываются к `transcript.last_good.json` с пометкой `[harness]`.
 - **Условный промпт:** минимальное ядро плюс необязательные секции, которые появляются только при наличии: проектный `AGENTS.md`, каталог видимых скиллов, именованные MCP-серверы, окружение. Если видимых скиллов нет, в промпте нет даже слова `skill`.
 - **Скиллы:** frontmatter в `skills/<name>/SKILL.md` (`name`, `description`, `disable-model-invocation`); обычные скиллы показываются только как имя, описание и путь; `/skill:name ...` разворачивает полный текст скилла в сообщение пользователя.
@@ -64,6 +64,14 @@ export BLOOD_HARNESS_MODEL=deepseek-v4.1-flash-free
 
 На каждом ходу харнесс синхронизирует `transcript.json` с версией модели и сохраняет `transcript.last_good.json` после принятого хода. `AGENTS.md` (в `BLOOD_HARNESS_CWD` или текущем cwd), каталог скиллов и `.blood-harness/mcp.json` добавляются в первый запрос только если реально существуют.
 
+### Надёжность и эксплуатация
+
+- `GET /health` возвращает `200` и `{"ok":true}` — удобно для проверки живости.
+- HTML-ответы отдаются с `Content-Security-Policy`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `Cache-Control: no-store`.
+- Временные ошибки модели (сеть, `408`, `429`, `5xx`) повторяются до трёх попыток с короткой задержкой; окончательная ошибка сохраняется событием `error` в журнале и показывается в UI.
+- Неизвестный инструмент или пустые/невалидные аргументы `bash` не запускают команду: модель получает ошибочный результат инструмента и может исправиться.
+- `timeout_s` ограничен сверху 86400 секундами; размер POST-тела ограничен 1 МиБ.
+
 ### Переменные окружения
 
 | Переменная | По умолчанию | Назначение |
@@ -87,6 +95,7 @@ export BLOOD_HARNESS_MODEL=deepseek-v4.1-flash-free
 {"kind":"tool","text":"exit_code: 0\ntimed_out: false\nelapsed_ms: 4\noutput_path: .blood-harness/log/outputs/t1_c0.txt\noutput:\n...","reasoning":"","tool_calls":[],"tool_call_id":"...","command":"...","exit_code":0,"elapsed_ms":4,"output_path":".blood-harness/log/outputs/t1_c0.txt"}
 {"kind":"meter","text":"[harness] turn 1 | context 37 tok | in 30 / out 7 | elapsed 25ms","reasoning":"","tool_calls":[],"tool_call_id":"","command":"","exit_code":0}
 {"kind":"transcript_edit","text":"adopted model transcript edit (3 messages)","reasoning":"","tool_calls":[],"tool_call_id":"","command":"","exit_code":0}
+{"kind":"error","text":"model HTTP 400: ...","reasoning":"","tool_calls":[],"tool_call_id":"","command":"","exit_code":0}
 ```
 
 Запросы к модели собираются из `transcript.json` (`{"messages":[ ... ]}`) и динамического системного промпта, а не из журнала. Журнал — это append-only история для UI и статистики использования. Поле `reasoning` сохраняется как `reasoning_content` для моделей, которые его используют.
