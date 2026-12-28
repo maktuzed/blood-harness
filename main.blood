@@ -10,6 +10,7 @@ struct Config {
     cwd: str,
     port: u16,
     bash_timeout_ms: u64,
+    skills_dir: str,
 }
 
 struct ToolCallTurn {
@@ -17,6 +18,7 @@ struct ToolCallTurn {
     name: str,
     arguments: str,
     command: str,
+    timeout_ms: u64,
 }
 
 struct ModelTurn {
@@ -27,15 +29,40 @@ struct ModelTurn {
 
 struct BashOutput {
     exit_code: i64,
-    stdout: str,
-    stderr: str,
+    output: str,
     timed_out: bool,
+    elapsed_ms: u64,
+    output_path: str,
+}
+
+@derive(Copy)
+struct Usage {
+    present: bool,
+    prompt_tokens: i64,
+    completion_tokens: i64,
+    cached_tokens: i64,
+    total_tokens: i64,
 }
 
 struct ModelResult {
     ok: bool,
     turn: ModelTurn,
     error: str,
+    http_status: u16,
+    usage: Usage,
+}
+
+struct Skill {
+    name: str,
+    description: str,
+    path: str,
+    manual_only: bool,
+}
+
+struct McpServer {
+    name: str,
+    command: str,
+    args: str,
 }
 
 fn env_or(name: str, fallback: str) -> str needs { std.sys.Env } {
@@ -59,6 +86,7 @@ fn load_config() -> Config needs { std.sys.Env } {
     let cwd = env_or("BLOOD_HARNESS_CWD", "")
     let port = parse_u64_or(env_or("BLOOD_HARNESS_PORT", "8787"), 8787).to_u16()
     let bash_timeout = parse_u64_or(env_or("BLOOD_HARNESS_BASH_TIMEOUT_MS", "30000"), 30000)
+    let skills_dir = env_or("BLOOD_HARNESS_SKILLS", "skills")
     Config {
         base_url: base,
         api_key: key,
@@ -67,7 +95,406 @@ fn load_config() -> Config needs { std.sys.Env } {
         cwd,
         port,
         bash_timeout_ms: bash_timeout,
+        skills_dir,
     }
+}
+
+fn session_dir(cfg: Config) -> str {
+    std.path.parent(cfg.session_path) ?? ".blood-harness"
+}
+
+fn transcript_path(cfg: Config) -> str {
+    "${session_dir(cfg)}/transcript.json"
+}
+
+fn last_good_path(cfg: Config) -> str {
+    "${session_dir(cfg)}/transcript.last_good.json"
+}
+
+fn outputs_dir(cfg: Config) -> str {
+    "${session_dir(cfg)}/log/outputs"
+}
+
+fn mcp_config_path(cfg: Config) -> str {
+    "${session_dir(cfg)}/mcp.json"
+}
+
+fn strip_quotes(s: str) -> str {
+    let t = s.trim()
+    if t.len() >= 2 {
+        if std.text.starts_with(t, "\"") && std.text.ends_with(t, "\"") {
+            return t[1..t.len() - 1].clone()
+        }
+        if std.text.starts_with(t, "'") && std.text.ends_with(t, "'") {
+            return t[1..t.len() - 1].clone()
+        }
+    }
+    t.clone()
+}
+
+fn frontmatter_value(text: str, key: str) -> Option<str> {
+    let first = true
+    let in_meta = false
+    for raw in text.lines() {
+        let line = raw.trim()
+        if first {
+            first = false
+            if line == "---" {
+                in_meta = true
+                continue
+            }
+            return .None
+        }
+        if in_meta {
+            if line == "---" { break }
+            let prefix = "${key}:"
+            if std.text.starts_with(line, prefix) {
+                let value = line[prefix.len()..].trim()
+                return .Some(strip_quotes(value))
+            }
+        }
+    }
+    .None
+}
+
+fn skill_body(text: str) -> str {
+    let out = ""
+    let first = true
+    let in_meta = false
+    let in_body = false
+    for raw in text.lines() {
+        let line = raw.trim()
+        if first {
+            first = false
+            if line == "---" {
+                in_meta = true
+                continue
+            }
+            in_body = true
+        } else if in_meta {
+            if line == "---" {
+                in_meta = false
+                in_body = true
+            }
+            continue
+        }
+        if in_body {
+            out.push(raw)
+            out.push("\n")
+        }
+    }
+    out.trim().clone()
+}
+
+fn read_text_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => return .None,
+        std.Malformed { .. } => return .None,
+    }
+    .Some(text)
+}
+
+fn load_skills(cfg: Config) -> Vec<Skill> needs { std.sys.Fs } {
+    let out = Vec.new()
+    let base = if cfg.skills_dir.is_empty() { "skills" } else { cfg.skills_dir.clone() }
+    let entries = std.sys.Fs.list(base) catch {
+        std.sys.IoError { .. } => return out,
+    }
+    for entry in entries {
+        if entry.kind is std.sys.FileKind.Dir {
+            let path = "${base}/${entry.name}/SKILL.md"
+            let exists = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+            if !exists { continue }
+            let text_opt = read_text_opt(path)
+            let text = match text_opt {
+                .Some(v) => v,
+                .None => continue,
+            }
+            let name = match frontmatter_value(text, "name") {
+                .Some(v) => v,
+                .None => entry.name.clone(),
+            }
+            let description = match frontmatter_value(text, "description") {
+                .Some(v) => v,
+                .None => "Read this skill.",
+            }
+            let manual_only = match frontmatter_value(text, "disable-model-invocation") {
+                .Some(v) => v == "true" || v == "True" || v == "TRUE" || v == "yes" || v == "1",
+                .None => false,
+            }
+            out.push(Skill { name, description, path, manual_only })
+        }
+    }
+    out
+}
+
+fn load_project_instructions(cfg: Config) -> str needs { std.sys.Fs } {
+    let path = if cfg.cwd.is_empty() { "AGENTS.md" } else { "${cfg.cwd}/AGENTS.md" }
+    let text = match read_text_opt(path) {
+        .Some(v) => v,
+        .None => return "",
+    }
+    cap_text(text, 40000)
+}
+
+fn parse_mcp_servers(text: str) -> Vec<McpServer> {
+    let bytes: [u8] = text
+    let root = std.json.Cursor.new(bytes)
+    let out = Vec.new()
+    try {
+        let servers_opt = root.opt_field("servers")?
+        if servers_opt is .Some(bound) {
+            let obj = bound
+            loop {
+                let f_opt = obj.next_field()?
+                if f_opt is .None { break }
+                if f_opt is .Some(f) {
+                    let name = std.text.from_utf8_slice(f.key_raw)?
+                    let cmd_opt = f.value.opt_str("command")?
+                    let cmd = cmd_opt ?? ""
+                    let args = ""
+                    let args_opt = f.value.get_field("args")?
+                    if args_opt is .Some(bound_args) {
+                        let arr = bound_args
+                        loop {
+                            let e_opt = arr.next_elem()?
+                            if e_opt is .None { break }
+                            if e_opt is .Some(e) {
+                                let a = e.as_str()?
+                                if !args.is_empty() { args.push(" ") }
+                                args.push(a)
+                            }
+                        }
+                    }
+                    out.push(McpServer { name, command: cmd, args })
+                }
+            }
+        }
+    } catch {
+        std.json.Bad { .. } => return Vec.new(),
+        std.Malformed { .. } => return Vec.new(),
+    }
+    out
+}
+
+fn load_mcp_servers(cfg: Config) -> Vec<McpServer> needs { std.sys.Fs } {
+    let text = match read_text_opt(mcp_config_path(cfg)) {
+        .Some(v) => v,
+        .None => return Vec.new(),
+    }
+    parse_mcp_servers(text)
+}
+
+fn mcp_server_argv(server: McpServer) -> str {
+    if server.args.is_empty() { server.command.clone() } else { "${server.command} ${server.args}" }
+}
+
+fn build_system_prompt(cfg: Config, skills: Vec<Skill>, project: str, servers: Vec<McpServer>) -> str {
+    let prompt = "You are a coding agent. Tool: bash. Your editable context is ${transcript_path(cfg)}; edit it with bash — if it changes, your version is sent next. After each turn a [harness] line reports context tokens and elapsed time. Reply without a tool call to finish."
+    if !project.is_empty() {
+        prompt.push("\n\n<project_instructions>\n")
+        prompt.push(project)
+        prompt.push("\n</project_instructions>")
+    }
+    let visible: u64 = 0
+    for i in 0..skills.len() {
+        if !skills[i].manual_only { visible += 1 }
+    }
+    if visible > 0 {
+        prompt.push("\n\n<skills>\nRead a skill file with bash when its description matches the task:\n")
+        for i in 0..skills.len() {
+            let s = skills[i]
+            if !s.manual_only {
+                prompt.push("- ${s.name}: ${s.description} — ${s.path}\n")
+            }
+        }
+        prompt.push("</skills>")
+    }
+    if servers.len() > 0 {
+        prompt.push("\n\n<mcp_servers>\nConfigured MCP servers; use blood-harness mcp-client from bash:\n")
+        for i in 0..servers.len() {
+            let server = servers[i]
+            let argv = mcp_server_argv(server)
+            prompt.push("- ${server.name}: `blood-harness mcp-client list ${argv}` / `blood-harness mcp-client call <tool> <json-args> ${argv}`\n")
+        }
+        prompt.push("</mcp_servers>")
+    }
+    let cwd = if cfg.cwd.is_empty() { "." } else { cfg.cwd.clone() }
+    prompt.push("\n\n<environment>\ncwd: ${cwd}\nmodel: ${cfg.model}\n</environment>")
+    prompt
+}
+
+fn expand_manual_command(cfg: Config, message: str, skills: Vec<Skill>) -> Result<str, str> needs { std.sys.Fs } {
+    let trim = message.trim()
+    let after = std.text.strip_prefix(trim, "/skill:") catch {
+        std.NotFound { .. } => return .Ok(message.clone()),
+    }
+    let end = after.len()
+    let i: u64 = 0
+    let scanning = true
+    while i < end && scanning {
+        let b = std.text.byte(after, i)
+        if b == 32 || b == 9 || b == 10 || b == 13 {
+            scanning = false
+        } else {
+            i += 1
+        }
+    }
+    let name = after[..i].clone()
+    if name.is_empty() { return .Err("missing skill name after /skill:") }
+    let rest = after[i..].trim()
+    let found_index: i64 = -1
+    for j in 0..skills.len() {
+        if skills[j].name == name {
+            found_index = j.to_i64()
+            break
+        }
+    }
+    if found_index < 0 { return .Err("unknown skill: ${name}") }
+    let idx = found_index.to_u64()
+    let chosen_name = skills[idx].name.clone()
+    let chosen_path = skills[idx].path.clone()
+    let text = match read_text_opt(chosen_path) {
+        .Some(v) => v,
+        .None => return .Err("cannot read skill ${name}"),
+    }
+    let body = skill_body(text)
+    let out = "<skill name=\"${html_escape(chosen_name)}\" location=\"${html_escape(chosen_path)}\">\n${body}\n</skill>"
+    if !rest.is_empty() {
+        out.push("\n\n")
+        out.push(rest)
+    }
+    .Ok(out)
+}
+
+fn transcript_text(msgs: Vec<str>) -> str {
+    let out = "{\"messages\":["
+    for i in 0..msgs.len() {
+        if i > 0 { out.push(",") }
+        out.push(msgs[i])
+    }
+    out.push("]}\n")
+    out
+}
+
+fn parse_transcript(text: str) -> Result<Vec<str>, str> {
+    let bytes: [u8] = text
+    let c = std.json.Cursor.new(bytes)
+    let msgs_opt: Option<std.json.Cursor> = try {
+        c.opt_field("messages")?
+    } catch {
+        std.json.Bad { .. } => return .Err("invalid JSON"),
+    }
+    match msgs_opt {
+        .None => return .Err("missing messages array"),
+        .Some(bound) => {
+            let arr = bound
+            let out = Vec.new()
+            loop {
+                let next_opt: Option<std.json.Cursor> = try {
+                    arr.next_elem()?
+                } catch {
+                    std.json.Bad { .. } => return .Err("messages is not an array"),
+                }
+                match next_opt {
+                    .None => break,
+                    .Some(item) => {
+                        let role_opt: Option<str> = try {
+                            item.opt_str("role")?
+                        } catch {
+                            std.json.Bad { .. } => return .Err("message is not an object"),
+                        }
+                        let role = role_opt ?? ""
+                        if role.is_empty() { return .Err("message has no role") }
+                        let raw = try {
+                            item.raw()?
+                        } catch {
+                            std.json.Bad { .. } => return .Err("invalid message JSON"),
+                        }
+                        let raw_text = try {
+                            std.text.from_utf8_slice(raw)?
+                        } catch {
+                            std.Malformed { .. } => return .Err("invalid UTF-8"),
+                        }
+                        out.push(raw_text)
+                    }
+                }
+            }
+            .Ok(out)
+        }
+    }
+}
+
+fn user_message_json(text: str) -> str {
+    "{\"role\":\"user\",\"content\":${json_str(text)}}"
+}
+
+fn tool_message_json(id: str, content: str) -> str {
+    "{\"role\":\"tool\",\"tool_call_id\":${json_str(id)},\"content\":${json_str(content)}}"
+}
+
+fn assistant_message_json(turn: ModelTurn, base_id: u64) -> str {
+    let calls_json = ""
+    let call_count: u64 = 0
+    if turn.tool_calls.len() > 0 {
+        calls_json = "["
+        for i in 0..turn.tool_calls.len() {
+            if i > 0 { calls_json.push(",") }
+            let tc = turn.tool_calls[i]
+            let id = if tc.id.is_empty() { "call_${base_id + i}" } else { tc.id.clone() }
+            calls_json.push("{\"id\":${json_str(id)},\"type\":\"function\",\"function\":{\"name\":${json_str(tc.name)},\"arguments\":${json_str(tc.arguments)}}}")
+            call_count += 1
+        }
+        calls_json.push("]")
+    }
+    let content_json = if turn.content.is_empty() && call_count > 0 { "null" } else { json_str(turn.content) }
+    let msg = "{\"role\":\"assistant\",\"content\":${content_json}"
+    if !turn.reasoning.is_empty() { msg.push(",\"reasoning_content\":${json_str(turn.reasoning)}") }
+    if call_count > 0 { msg.push(",\"tool_calls\":$calls_json") }
+    msg.push("}")
+    msg
+}
+
+fn write_text_file(path: str, text: str) -> Result<(), str> needs { std.sys.Fs } {
+    let parent = std.path.parent(path) ?? ""
+    if !parent.is_empty() {
+        std.sys.Fs.make_dir_all(parent) catch {
+            std.sys.IoError { kind, path: p } => return .Err("cannot create ${p}: ${kind.message()}"),
+        }
+    }
+    std.sys.write_text(path, text) catch {
+        std.sys.IoError { kind, path: p } => return .Err("cannot write ${p}: ${kind.message()}"),
+    }
+    .Ok(())
+}
+
+fn write_transcript(cfg: Config, msgs: Vec<str>) -> Result<(), str> needs { std.sys.Fs } {
+    write_text_file(transcript_path(cfg), transcript_text(msgs))
+}
+
+fn write_last_good(cfg: Config, msgs: Vec<str>) -> Result<(), str> needs { std.sys.Fs } {
+    write_text_file(last_good_path(cfg), transcript_text(msgs))
+}
+
+fn clone_messages(msgs: Vec<str>) -> Vec<str> {
+    let out = Vec.new()
+    for i in 0..msgs.len() { out.push(msgs[i].clone()) }
+    out
+}
+
+fn file_differs(path: str, expected: str) -> Option<str> needs { std.sys.Fs } {
+    let text = read_text_opt(path) ?? ""
+    if text == expected { return .None }
+    .Some(text)
+}
+
+fn format_meter(turn_no: u64, context_tokens: i64, in_tokens: i64, out_tokens: i64, cached_tokens: i64, elapsed_ms: i64) -> str {
+    let cached_part = if cached_tokens > 0 { " / cached ${cached_tokens}" } else { "" }
+    "[harness] turn ${turn_no} | context ${context_tokens} tok | in ${in_tokens} / out ${out_tokens}${cached_part} | elapsed ${elapsed_ms}ms"
+}
+
+fn estimate_tokens(text: str) -> i64 {
+    (text.len() / 4).to_i64()
 }
 
 fn join_url(base: str, path: str) -> str {
@@ -77,9 +504,7 @@ fn join_url(base: str, path: str) -> str {
     out
 }
 
-fn system_prompt() -> str {
-    "You are a minimal coding agent with one tool: bash. Use bash for files, tests and MCP servers. Skills live in ./skills/<name>/SKILL.md; read one with bash when it matches the task. Keep answers short."
-}
+
 
 fn json_str(s: str) -> str {
     std.json.encode(s)
@@ -102,7 +527,7 @@ fn event_user(text: str) -> str {
     "{\"kind\":\"user\",\"text\":${json_str(text)},\"reasoning\":\"\",\"tool_calls\":[],\"tool_call_id\":\"\",\"command\":\"\",\"exit_code\":0}"
 }
 
-fn event_assistant(turn: ModelTurn, base_id: u64) -> str {
+fn event_assistant_with(turn: ModelTurn, base_id: u64, prompt_tokens: i64, completion_tokens: i64, cached_tokens: i64, elapsed_ms: i64) -> str {
     let calls = "["
     for i in 0..turn.tool_calls.len() {
         if i > 0 { calls.push(",") }
@@ -111,11 +536,35 @@ fn event_assistant(turn: ModelTurn, base_id: u64) -> str {
         calls.push("{\"id\":${json_str(id)},\"name\":${json_str(tc.name)},\"arguments\":${json_str(tc.arguments)}}")
     }
     calls.push("]")
-    "{\"kind\":\"assistant\",\"text\":${json_str(turn.content)},\"reasoning\":${json_str(turn.reasoning)},\"tool_calls\":$calls,\"tool_call_id\":\"\",\"command\":\"\",\"exit_code\":0}"
+    "{\"kind\":\"assistant\",\"text\":${json_str(turn.content)},\"reasoning\":${json_str(turn.reasoning)},\"tool_calls\":$calls,\"tool_call_id\":\"\",\"command\":\"\",\"exit_code\":0,\"prompt_tokens\":$prompt_tokens,\"completion_tokens\":$completion_tokens,\"cached_tokens\":$cached_tokens,\"elapsed_ms\":$elapsed_ms}"
 }
 
-fn event_tool(tool_call_id: str, command: str, output: str, exit_code: i64) -> str {
-    "{\"kind\":\"tool\",\"text\":${json_str(output)},\"reasoning\":\"\",\"tool_calls\":[],\"tool_call_id\":${json_str(tool_call_id)},\"command\":${json_str(command)},\"exit_code\":$exit_code}"
+fn event_tool_full(tool_call_id: str, command: str, output: str, exit_code: i64, elapsed_ms: i64, output_path: str) -> str {
+    "{\"kind\":\"tool\",\"text\":${json_str(output)},\"reasoning\":\"\",\"tool_calls\":[],\"tool_call_id\":${json_str(tool_call_id)},\"command\":${json_str(command)},\"exit_code\":$exit_code,\"elapsed_ms\":$elapsed_ms,\"output_path\":${json_str(output_path)}}"
+}
+
+fn event_meter(text: str) -> str {
+    "{\"kind\":\"meter\",\"text\":${json_str(text)},\"reasoning\":\"\",\"tool_calls\":[],\"tool_call_id\":\"\",\"command\":\"\",\"exit_code\":0}"
+}
+
+fn event_transcript_edit(text: str) -> str {
+    "{\"kind\":\"transcript_edit\",\"text\":${json_str(text)},\"reasoning\":\"\",\"tool_calls\":[],\"tool_call_id\":\"\",\"command\":\"\",\"exit_code\":0}"
+}
+
+fn count_events(lines: Vec<str>, kind: str) -> u64 {
+    let count: u64 = 0
+    for i in 0..lines.len() {
+        if event_str(lines[i], "kind") == kind { count += 1 }
+    }
+    count
+}
+
+fn sum_event_i64(lines: Vec<str>, key: str) -> i64 {
+    let total: i64 = 0
+    for i in 0..lines.len() {
+        total += event_i64(lines[i], key)
+    }
+    total
 }
 
 fn opt_field_str(line: str, key: str) -> Option<str> {
@@ -189,83 +638,21 @@ fn reset_session(path: str) -> Result<(), str> needs { std.sys.Fs } {
     save_lines(path, Vec.new())
 }
 
-fn event_to_message_json(line: str) -> str fails { std.json.Bad } {
-    let bytes: [u8] = line
-    let c = std.json.Cursor.new(bytes)
-    let kind_opt = c.opt_str("kind")?
-    let kind = kind_opt ?? ""
-    if kind == "user" {
-        let text_opt = c.opt_str("text")?
-        let text = text_opt ?? ""
-        return "{\"role\":\"user\",\"content\":${json_str(text)}}"
-    }
-    if kind == "tool" {
-        let text_opt = c.opt_str("text")?
-        let text = text_opt ?? ""
-        let id_opt = c.opt_str("tool_call_id")?
-        let id = id_opt ?? ""
-        return "{\"role\":\"tool\",\"tool_call_id\":${json_str(id)},\"content\":${json_str(text)}}"
-    }
-    if kind == "assistant" {
-        let text_opt = c.opt_str("text")?
-        let text = text_opt ?? ""
-        let reasoning_opt = c.opt_str("reasoning")?
-        let reasoning = reasoning_opt ?? ""
-        let calls_json = ""
-        let call_count: u64 = 0
-        let calls_opt = c.get_field("tool_calls")?
-        if calls_opt is .Some(bound_arr) {
-            let arr = bound_arr
-            calls_json = "["
-            loop {
-                let next = arr.next_elem()?
-                if next is .None { break }
-                if next is .Some(tc) {
-                    if call_count > 0 { calls_json.push(",") }
-                    let id_opt = tc.opt_str("id")?
-                    let id = id_opt ?? ""
-                    let name_opt = tc.opt_str("name")?
-                    let name = name_opt ?? "bash"
-                    let args_opt = tc.opt_str("arguments")?
-                    let args = args_opt ?? "{}"
-                    calls_json.push("{\"id\":${json_str(id)},\"type\":\"function\",\"function\":{\"name\":${json_str(name)},\"arguments\":${json_str(args)}}}")
-                    call_count += 1
-                }
-            }
-            calls_json.push("]")
-        }
-        let content_json = if text.is_empty() && call_count > 0 { "null" } else { json_str(text) }
-        let msg = "{\"role\":\"assistant\",\"content\":${content_json}"
-        if !reasoning.is_empty() {
-            msg.push(",\"reasoning_content\":${json_str(reasoning)}")
-        }
-        if call_count > 0 {
-            msg.push(",\"tool_calls\":$calls_json")
-        }
-        msg.push("}")
-        return msg
-    }
-    ""
-}
-
-fn model_request_body(cfg: Config, lines: Vec<str>) -> str fails { std.json.Bad } {
-    let messages = "[{\"role\":\"system\",\"content\":${json_str(system_prompt())}}"
-    for i in 0..lines.len() {
-        let msg = event_to_message_json(lines[i])?
-        if !msg.is_empty() {
-            messages.push(",")
-            messages.push(msg)
-        }
+fn model_request_body(cfg: Config, sys_prompt: str, msgs: Vec<str>) -> str {
+    let messages = "[{\"role\":\"system\",\"content\":${json_str(sys_prompt)}}"
+    for i in 0..msgs.len() {
+        messages.push(",")
+        messages.push(msgs[i])
     }
     messages.push("]")
-    let tools = "[{\"type\":\"function\",\"function\":{\"name\":\"bash\",\"description\":\"Run a bash command and return stdout, stderr and exit code.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\",\"description\":\"The bash command to run.\"}},\"required\":[\"command\"]}}}]"
+    let tools = "[{\"type\":\"function\",\"function\":{\"name\":\"bash\",\"description\":\"Run a bash command and return combined output, exit code and elapsed time.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\",\"description\":\"The bash command to run.\"},\"timeout_s\":{\"type\":\"integer\",\"description\":\"Optional timeout in seconds for this call.\"}},\"required\":[\"command\"]}}}]"
     "{\"model\":${json_str(cfg.model)},\"messages\":$messages,\"tools\":$tools,\"tool_choice\":\"auto\"}"
 }
 
 fn command_from_arguments(args: str) -> str {
     let bytes: [u8] = args
     let c = std.json.Cursor.new(bytes)
-    let res = try {
+    let res: Option<str> = try {
         c.opt_str("command")?
     } catch {
         std.json.Bad { .. } => .None,
@@ -273,6 +660,20 @@ fn command_from_arguments(args: str) -> str {
     match res {
         .Some(v) => v,
         .None => "",
+    }
+}
+
+fn timeout_ms_from_arguments(args: str) -> u64 {
+    let bytes: [u8] = args
+    let c = std.json.Cursor.new(bytes)
+    let res: Option<u64> = try {
+        c.opt_u64("timeout_s")?
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    match res {
+        .Some(v) => v * 1000,
+        .None => 0,
     }
 }
 
@@ -302,63 +703,196 @@ fn parse_model_turn(text: str) -> ModelTurn fails { std.json.Bad } {
                 let args_opt = func.opt_str("arguments")?
                 let args = args_opt ?? "{}"
                 let cmd = command_from_arguments(args)
-                calls.push(ToolCallTurn { id, name, arguments: args, command: cmd })
+                let timeout_ms = timeout_ms_from_arguments(args)
+                calls.push(ToolCallTurn { id, name, arguments: args, command: cmd, timeout_ms })
             }
         }
     }
     ModelTurn { content, reasoning, tool_calls: calls }
 }
 
+fn empty_usage() -> Usage {
+    Usage { present: false, prompt_tokens: 0, completion_tokens: 0, cached_tokens: 0, total_tokens: 0 }
+}
+
+fn parse_usage(text: str) -> Usage {
+    let bytes: [u8] = text
+    let c = std.json.Cursor.new(bytes)
+    try {
+        let usage_opt = c.opt_field("usage")?
+        match usage_opt {
+            .None => return empty_usage(),
+            .Some(u) => {
+                let prompt_opt = u.opt_i64("prompt_tokens")?
+                let prompt = prompt_opt ?? 0
+                let completion_opt = u.opt_i64("completion_tokens")?
+                let completion = completion_opt ?? 0
+                let total_opt = u.opt_i64("total_tokens")?
+                let total = total_opt ?? (prompt + completion)
+                let mut_cached: i64 = 0
+                let details_opt = u.opt_field("prompt_tokens_details")?
+                if details_opt is .Some(details) {
+                    let cached_opt = details.opt_i64("cached_tokens")?
+                    mut_cached = cached_opt ?? 0
+                }
+                return Usage {
+                    present: true,
+                    prompt_tokens: prompt,
+                    completion_tokens: completion,
+                    cached_tokens: mut_cached,
+                    total_tokens: total,
+                }
+            }
+        }
+    } catch {
+        std.json.Bad { .. } => return empty_usage(),
+    }
+    empty_usage()
+}
+
+fn model_error(message: str, status: u16) -> ModelResult {
+    ModelResult {
+        ok: false,
+        turn: ModelTurn { content: "", reasoning: "", tool_calls: Vec.new() },
+        error: message.clone(),
+        http_status: status,
+        usage: empty_usage(),
+    }
+}
+
 fn model_request_error(cfg: Config, body: str) -> ModelResult needs { http.Client } {
     let url = join_url(cfg.base_url, "chat/completions")
     let req = http.ClientRequest.post(url)
     let req = req.with_header("Content-Type", "application/json") catch {
-        err => return ModelResult { ok: false, turn: ModelTurn { content: "", reasoning: "", tool_calls: Vec.new() }, error: "invalid request header: ${std.text.show(err)}" },
+        err => return model_error("invalid request header: ${std.text.show(err)}", 0),
     }
     let req = if cfg.api_key.is_empty() {
         req
     } else {
         req.with_bearer(cfg.api_key) catch {
-            err => return ModelResult { ok: false, turn: ModelTurn { content: "", reasoning: "", tool_calls: Vec.new() }, error: "invalid API key header: ${std.text.show(err)}" },
+            err => return model_error("invalid API key header: ${std.text.show(err)}", 0),
         }
     }
     let req = req.with_json_body(body)
     let req = req.with_timeout(http.ClientTimeout { connect_ms: 10_000, headers_ms: 120_000, total_ms: 180_000, idle_ms: 30_000 })
     let res = http.Client.execute(req) catch {
-        err => return ModelResult { ok: false, turn: ModelTurn { content: "", reasoning: "", tool_calls: Vec.new() }, error: "model request failed: ${std.text.show(err)}" },
+        err => return model_error("model request failed: ${std.text.show(err)}", 0),
     }
     let text = std.text.from_utf8_lossy(res.body.view_of())
     if res.status < 200 || res.status >= 300 {
         let snippet = if text.len() > 600 { text[..text.floor_char_boundary(600)].clone() } else { text.clone() }
-        return ModelResult { ok: false, turn: ModelTurn { content: "", reasoning: "", tool_calls: Vec.new() }, error: "model HTTP ${res.status}: $snippet" }
+        return model_error("model HTTP ${res.status}: $snippet", res.status)
     }
     let turn = try {
         parse_model_turn(text)?
     } catch {
-        err => return ModelResult { ok: false, turn: ModelTurn { content: "", reasoning: "", tool_calls: Vec.new() }, error: "invalid model JSON: ${std.text.show(err)}" },
+        err => return model_error("invalid model JSON: ${std.text.show(err)}", res.status),
     }
-    ModelResult { ok: true, turn, error: "" }
+    let usage = parse_usage(text)
+    ModelResult { ok: true, turn, error: "", http_status: res.status, usage }
 }
 
-fn run_bash(command: str, timeout_ms: u64, cwd: str) -> BashOutput needs { std.sys.Process } {
-    let cmd = std.sys.command("bash")
-    cmd.args.push("-c")
-    cmd.args.push(command.clone())
-    if !cwd.is_empty() { cmd.cwd = cwd.clone() }
-    cmd.timeout_ns = timeout_ms * 1_000_000
-    let out = std.sys.Process.run_status(cmd) catch {
-        std.sys.IoError { kind, .. } => if kind is std.sys.IoKind.TimedOut {
-            return BashOutput { exit_code: 124, stdout: "", stderr: "command timed out", timed_out: true }
-        } else {
-            return BashOutput { exit_code: -1, stdout: "", stderr: "failed to run bash: ${kind.message()}", timed_out: false }
-        },
-    }
-    let code = match out.status {
+fn exit_code_of(exit: std.sys.Exit) -> i64 {
+    match exit {
         .Code { code } => code.to_i64(),
         .Signal { number } => 128 + number.to_i64(),
         .Unknown => -1,
     }
-    BashOutput { exit_code: code, stdout: out.stdout, stderr: out.stderr, timed_out: out.timed_out }
+}
+
+fn run_bash(command: str, timeout_ms: u64, cwd: str, output_path: str) -> BashOutput needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let cmd = std.sys.command("bash")
+    cmd.args.push("-c")
+    cmd.args.push(command.clone())
+    if !cwd.is_empty() { cmd.cwd = cwd.clone() }
+    let opts = std.sys.SpawnOptions.piped()
+    opts.stdin = std.sys.StdinMode.Null
+    opts.stderr = std.sys.Stream.MergeStdout
+    let child = std.sys.spawn_io(cmd, opts) catch {
+        std.sys.IoError { kind, .. } => return BashOutput {
+            exit_code: -1,
+            output: "failed to run bash: ${kind.message()}",
+            timed_out: false,
+            elapsed_ms: 0,
+            output_path: "",
+        },
+    }
+    let timer = std.time.Timer.start()
+    let buf = std.bytes.Bytes.new()
+    let exit_code: i64 = -1
+    let timed_out = false
+    let read_failed = ""
+    let done = false
+    loop {
+        let elapsed = timer.elapsed_ms()
+        if elapsed >= timeout_ms {
+            timed_out = true
+            break
+        }
+        let remaining_ms = timeout_ms - elapsed
+        let n_opt: Option<u64> = try {
+            std.Option.Some(child.read_stdout_within(mut buf, remaining_ms * 1_000_000)?)
+        } catch {
+            std.sys.IoError { kind, .. } => if kind is std.sys.IoKind.TimedOut {
+                std.Option.None
+            } else {
+                read_failed = kind.message()
+                std.Option.None
+            },
+        }
+        match n_opt {
+            .None => {
+                if read_failed.is_empty() { timed_out = true }
+                break
+            },
+            .Some(n) => if n == 0 {
+                let waited = timer.elapsed_ms()
+                if waited >= timeout_ms {
+                    timed_out = true
+                    break
+                }
+                let wait_ms = timeout_ms - waited
+                let exit_opt: Option<std.sys.Exit> = try {
+                    child.wait_within(wait_ms * 1_000_000)?
+                } catch {
+                    std.sys.IoError { kind, .. } => if kind is std.sys.IoKind.TimedOut {
+                        std.Option.None
+                    } else {
+                        read_failed = kind.message()
+                        std.Option.None
+                    },
+                }
+                match exit_opt {
+                    .Some(ex) => {
+                        exit_code = exit_code_of(ex)
+                        done = true
+                        break
+                    },
+                    .None => {
+                        if read_failed.is_empty() { timed_out = true }
+                        break
+                    }
+                }
+            },
+        }
+    }
+    let elapsed_ms = timer.elapsed_ms()
+    child.abort()
+    if timed_out { exit_code = 124 }
+    let output = std.text.from_utf8_lossy(buf.view_of())
+    if !read_failed.is_empty() {
+        if exit_code < 0 { exit_code = -1 }
+        output.push("\nfailed to read bash output: ${read_failed}")
+    }
+    let _ = done
+    let saved_path = ""
+    if !output_path.is_empty() {
+        match write_text_file(output_path, output) {
+            .Ok(_) => saved_path = output_path.clone(),
+            .Err(_) => (),
+        }
+    }
+    BashOutput { exit_code, output, timed_out, elapsed_ms, output_path: saved_path }
 }
 
 fn cap_text(s: str, max: u64) -> str {
@@ -368,49 +902,178 @@ fn cap_text(s: str, max: u64) -> str {
 }
 
 fn bash_result_text(output: BashOutput) -> str {
-    let stdout = cap_text(output.stdout, 65536)
-    let stderr = cap_text(output.stderr, 16384)
-    "exit_code: ${output.exit_code}\ntimed_out: ${output.timed_out}\nstdout:\n${stdout}\nstderr:\n${stderr}"
+    let text = cap_text(output.output, 65536)
+    "exit_code: ${output.exit_code}\ntimed_out: ${output.timed_out}\nelapsed_ms: ${output.elapsed_ms}\noutput_path: ${output.output_path}\noutput:\n${text}"
 }
 
-fn run_agent(cfg: Config, mut lines: Vec<str>) -> Result<(), str> needs { std.sys.Fs, std.sys.Process, http.Client } {
+fn append_session(cfg: Config, mut lines: Vec<str>, line: str) -> Result<(), str> needs { std.sys.Fs } {
+    append_line(cfg.session_path, mut lines, line)
+}
+
+fn run_agent(cfg: Config, initial_msgs: Vec<str>, mut lines: Vec<str>) -> Result<(), str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, http.Client } {
+    let skills = load_skills(cfg)
+    let project = load_project_instructions(cfg)
+    let servers = load_mcp_servers(cfg)
+    let sys_prompt = build_system_prompt(cfg, skills, project, servers)
+    let msgs = clone_messages(initial_msgs)
+    let initial_text = transcript_text(msgs)
+    let last_good_text = initial_text.clone()
+    match write_transcript(cfg, msgs) {
+        .Err(e) => return .Err(e),
+        .Ok(_) => (),
+    }
+    match write_last_good(cfg, msgs) {
+        .Err(e) => return .Err(e),
+        .Ok(_) => (),
+    }
+    let saved_text = initial_text
+    let edited_pending = false
+    let turn_no = count_events(lines, "assistant") + 1
     let step: u64 = 0
     loop {
         if step >= 12 { return .Err("too many tool steps") }
-        let body = try {
-            model_request_body(cfg, lines)?
-        } catch {
-            std.json.Bad { .. } => return .Err("cannot build model request"),
-        }
+        let body = model_request_body(cfg, sys_prompt, msgs)
+        let timer = std.time.Timer.start()
         let result = model_request_error(cfg, body)
-        if !result.ok { return .Err(result.error) }
+        if !result.ok {
+            if edited_pending && result.http_status >= 400 && result.http_status < 500 {
+                let restored = match parse_transcript(last_good_text) {
+                    .Ok(v) => v,
+                    .Err(_) => Vec.new(),
+                }
+                let note = "[harness] transcript edit rejected by the model API (${result.error}); restored the last good transcript."
+                restored.push(user_message_json(note))
+                msgs = restored
+                saved_text = transcript_text(msgs)
+                match write_transcript(cfg, msgs) {
+                    .Err(e) => return .Err(e),
+                    .Ok(_) => (),
+                }
+                match append_session(cfg, mut lines, event_transcript_edit(note)) {
+                    .Err(e) => return .Err(e),
+                    .Ok(_) => (),
+                }
+                edited_pending = false
+                continue
+            }
+            return .Err(result.error)
+        }
+        if edited_pending { edited_pending = false }
         let turn = result.turn
-        let base_id = lines.len() + 1
-        let assistant_line = event_assistant(turn, base_id)
-        match append_line(cfg.session_path, mut lines, assistant_line) {
+        let base_id = msgs.len() + 1
+        msgs.push(assistant_message_json(turn, base_id))
+        saved_text = transcript_text(msgs)
+        match write_transcript(cfg, msgs) {
             .Err(e) => return .Err(e),
             .Ok(_) => (),
         }
-        if turn.tool_calls.len() == 0 {
-            return .Ok(())
-        }
+        let tool_msgs = Vec.new()
+        let tool_events = Vec.new()
         for i in 0..turn.tool_calls.len() {
             let tc = turn.tool_calls[i]
             let id = if tc.id.is_empty() { "call_${base_id + i}" } else { tc.id.clone() }
-            let out = run_bash(tc.command, cfg.bash_timeout_ms, cfg.cwd)
+            let timeout = if tc.timeout_ms > 0 { tc.timeout_ms } else { cfg.bash_timeout_ms }
+            let out_path = "${outputs_dir(cfg)}/t${turn_no}_c${i}.txt"
+            let out = run_bash(tc.command, timeout, cfg.cwd, out_path)
             let out_text = bash_result_text(out)
-            let tool_line = event_tool(id, tc.command, out_text, out.exit_code)
-            match append_line(cfg.session_path, mut lines, tool_line) {
+            tool_msgs.push(tool_message_json(id, out_text))
+            tool_events.push(event_tool_full(id, tc.command, out_text, out.exit_code, out.elapsed_ms.to_i64(), out.output_path))
+        }
+        let turn_elapsed = timer.elapsed_ms().to_i64()
+        let assistant_event = event_assistant_with(turn, base_id, result.usage.prompt_tokens, result.usage.completion_tokens, result.usage.cached_tokens, turn_elapsed)
+        match append_session(cfg, mut lines, assistant_event) {
+            .Err(e) => return .Err(e),
+            .Ok(_) => (),
+        }
+        for i in 0..tool_events.len() {
+            match append_session(cfg, mut lines, tool_events[i]) {
                 .Err(e) => return .Err(e),
                 .Ok(_) => (),
             }
         }
+        let total_in = sum_event_i64(lines, "prompt_tokens")
+        let total_out = sum_event_i64(lines, "completion_tokens")
+        let total_cached = sum_event_i64(lines, "cached_tokens")
+        let total_elapsed = sum_event_i64(lines, "elapsed_ms")
+        let context_tokens = if result.usage.present {
+            result.usage.prompt_tokens + result.usage.completion_tokens
+        } else {
+            estimate_tokens(transcript_text(msgs)) + estimate_tokens(sys_prompt)
+        }
+        let meter_text = format_meter(turn_no, context_tokens, total_in, total_out, total_cached, total_elapsed)
+        match append_session(cfg, mut lines, event_meter(meter_text)) {
+            .Err(e) => return .Err(e),
+            .Ok(_) => (),
+        }
+        let clean_msgs = clone_messages(msgs)
+        for i in 0..tool_msgs.len() { clean_msgs.push(tool_msgs[i].clone()) }
+        clean_msgs.push(user_message_json(meter_text))
+        let clean_text = transcript_text(clean_msgs)
+        let final_msgs = clean_msgs
+        let adopted = false
+        let rejected_note = ""
+        match read_text_opt(transcript_path(cfg)) {
+            .Some(disk_text) => if disk_text != saved_text {
+                match parse_transcript(disk_text) {
+                    .Ok(edited_msgs) => {
+                        let merged = clone_messages(edited_msgs)
+                        for i in 0..tool_msgs.len() { merged.push(tool_msgs[i].clone()) }
+                        merged.push(user_message_json(meter_text))
+                        final_msgs = merged
+                        adopted = true
+                    }
+                    .Err(err) => {
+                        rejected_note = "[harness] transcript.json edit rejected: ${err}. Restored previous transcript."
+                        final_msgs.push(user_message_json(rejected_note))
+                    }
+                }
+            },
+            .None => {
+                rejected_note = "[harness] transcript.json edit rejected: file missing. Restored previous transcript."
+                final_msgs.push(user_message_json(rejected_note))
+            }
+        }
+        let final_text = transcript_text(final_msgs)
+        msgs = clone_messages(final_msgs)
+        match write_transcript(cfg, final_msgs) {
+            .Err(e) => return .Err(e),
+            .Ok(_) => (),
+        }
+        saved_text = final_text
+        if adopted {
+            last_good_text = clean_text
+            match write_text_file(last_good_path(cfg), last_good_text) {
+                .Err(e) => return .Err(e),
+                .Ok(_) => (),
+            }
+            edited_pending = true
+            let note = "adopted model transcript edit (${final_msgs.len()} messages)"
+            match append_session(cfg, mut lines, event_transcript_edit(note)) {
+                .Err(e) => return .Err(e),
+                .Ok(_) => (),
+            }
+        } else {
+            last_good_text = saved_text.clone()
+            match write_text_file(last_good_path(cfg), last_good_text) {
+                .Err(e) => return .Err(e),
+                .Ok(_) => (),
+            }
+            edited_pending = false
+            if !rejected_note.is_empty() {
+                match append_session(cfg, mut lines, event_transcript_edit(rejected_note)) {
+                    .Err(e) => return .Err(e),
+                    .Ok(_) => (),
+                }
+            }
+        }
+        if turn.tool_calls.len() == 0 { return .Ok(()) }
         step += 1
+        turn_no += 1
     }
     .Ok(())
 }
 
-const PAGE_STYLE: str = "*{box-sizing:border-box}body{margin:0 auto;max-width:920px;padding:24px;background:#fff;color:#000;font:15px/1.5 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}header{display:flex;justify-content:space-between;align-items:center;border-bottom:1px solid #000;margin-bottom:24px;padding-bottom:12px}h1{font-size:15px;margin:0;letter-spacing:.12em;text-transform:uppercase}article{border:1px solid #000;padding:12px;margin:0 0 12px}article.user{background:#000;color:#fff}article.user .label,article.user pre{color:#fff}.label{font-size:11px;text-transform:uppercase;letter-spacing:.12em;display:block;margin-bottom:6px}pre{white-space:pre-wrap;word-break:break-word;margin:0}details.tool{border:1px dashed #000;padding:8px 12px;margin:0 0 12px}summary{cursor:pointer}details.tool pre{max-height:420px;overflow:auto;margin-top:8px}header form{margin:0}header button{padding:4px 10px;font-size:11px}form.composer{display:flex;gap:8px;margin-top:16px;align-items:stretch}textarea{flex:1;min-height:96px;padding:10px;border:1px solid #000;background:#fff;color:#000;font:inherit;resize:vertical}button{padding:10px 16px;border:1px solid #000;background:#000;color:#fff;font:inherit;cursor:pointer}.error{border:1px solid #000;border-left:8px solid #000;padding:10px 12px;margin:0 0 12px;white-space:pre-wrap}.empty{border:1px dashed #000;padding:12px;margin:0 0 12px;opacity:.65}@media (prefers-color-scheme:dark){body{background:#000;color:#fff}header{border-color:#fff}article{border-color:#fff}article.user{background:#fff;color:#000}article.user .label,article.user pre{color:#000}details.tool{border-color:#fff}textarea{background:#000;color:#fff;border-color:#fff}button{background:#fff;color:#000;border-color:#fff}}"
+const PAGE_STYLE: str = "*{box-sizing:border-box}body{margin:0 auto;max-width:920px;padding:24px;background:#fff;color:#000;font:15px/1.5 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}header{display:flex;justify-content:space-between;align-items:center;border-bottom:1px solid #000;margin-bottom:24px;padding-bottom:12px}h1{font-size:15px;margin:0;letter-spacing:.12em;text-transform:uppercase}article{border:1px solid #000;padding:12px;margin:0 0 12px}article.user{background:#000;color:#fff}article.user .label,article.user pre{color:#fff}.label{font-size:11px;text-transform:uppercase;letter-spacing:.12em;display:block;margin-bottom:6px}pre{white-space:pre-wrap;word-break:break-word;margin:0}article.meter{border:0;border-top:1px solid #000;padding:6px 0;font-size:12px;opacity:.75}article.note{border:1px dashed #000;padding:8px 12px}details.tool{border:1px dashed #000;padding:8px 12px;margin:0 0 12px}summary{cursor:pointer}details.tool pre{max-height:420px;overflow:auto;margin-top:8px}header form{margin:0}header button{padding:4px 10px;font-size:11px}form.composer{display:flex;gap:8px;margin-top:16px;align-items:stretch}textarea{flex:1;min-height:96px;padding:10px;border:1px solid #000;background:#fff;color:#000;font:inherit;resize:vertical}button{padding:10px 16px;border:1px solid #000;background:#000;color:#fff;font:inherit;cursor:pointer}.error{border:1px solid #000;border-left:8px solid #000;padding:10px 12px;margin:0 0 12px;white-space:pre-wrap}.empty{border:1px dashed #000;padding:12px;margin:0 0 12px;opacity:.65}@media (prefers-color-scheme:dark){body{background:#000;color:#fff}header{border-color:#fff}article{border-color:#fff}article.user{background:#fff;color:#000}article.user .label,article.user pre{color:#000}article.meter{border-color:#fff}article.note{border-color:#fff}details.tool{border-color:#fff}textarea{background:#000;color:#fff;border-color:#fff}button{background:#fff;color:#000;border-color:#fff}}"
 
 fn render_event(line: str) -> str {
     let kind = event_str(line, "kind")
@@ -426,6 +1089,12 @@ fn render_event(line: str) -> str {
         let command = event_str(line, "command")
         let code = event_i64(line, "exit_code")
         return "<details class=\"tool\" open><summary>bash · exit $code · ${html_escape(command)}</summary><pre>${html_escape(command)}</pre><pre>${html_escape(text)}</pre></details>"
+    }
+    if kind == "meter" {
+        return "<article class=\"meter\"><pre>${html_escape(text)}</pre></article>"
+    }
+    if kind == "transcript_edit" {
+        return "<article class=\"note\"><span class=\"label\">transcript</span><pre>${html_escape(text)}</pre></article>"
     }
     ""
 }
@@ -447,11 +1116,31 @@ fn html_response(move page: str) -> http.Response {
     http.Response.text(200, move page).with_content_type("text/html; charset=utf-8")
 }
 
+fn html_response_status(status: u16, move page: str) -> http.Response {
+    http.Response.text(status, move page).with_content_type("text/html; charset=utf-8")
+}
+
 fn redirect_home() -> http.Response {
     http.Response.empty(303).with_header("Location", "/")
 }
 
-fn handle_post(req: http.Request, cfg: Config) -> http.Response needs { std.sys.Fs, std.sys.Process, http.Client } {
+fn reset_conversation(cfg: Config) -> Result<(), str> needs { std.sys.Fs } {
+    match reset_session(cfg.session_path) {
+        .Err(e) => return .Err(e),
+        .Ok(_) => (),
+    }
+    match write_text_file(transcript_path(cfg), "{\"messages\":[]}\n") {
+        .Err(e) => return .Err(e),
+        .Ok(_) => (),
+    }
+    match write_text_file(last_good_path(cfg), "{\"messages\":[]}\n") {
+        .Err(e) => return .Err(e),
+        .Ok(_) => (),
+    }
+    .Ok(())
+}
+
+fn handle_post(req: http.Request, cfg: Config) -> http.Response needs { std.sys.Fs, std.sys.Process, std.sys.Clock, http.Client } {
     let body = std.text.from_utf8_slice(req.body_bytes()) catch {
         std.Malformed { .. } => return http.Response.text(400, "bad form body"),
     }
@@ -460,14 +1149,55 @@ fn handle_post(req: http.Request, cfg: Config) -> http.Response needs { std.sys.
     let message = message_opt ?? ""
     let msg = message.trim()
     if msg.is_empty() { return redirect_home() }
+    let skills = load_skills(cfg)
+    let expanded = match expand_manual_command(cfg, msg, skills) {
+        .Ok(v) => v,
+        .Err(e) => {
+            let lines = load_lines(cfg.session_path)
+            return html_response_status(400, render_page(cfg, lines, e))
+        }
+    }
     let lines = load_lines(cfg.session_path)
+    let msgs = Vec.new()
+    let startup_note = ""
+    match read_text_opt(transcript_path(cfg)) {
+        .Some(text) => match parse_transcript(text) {
+            .Ok(v) => msgs = v,
+            .Err(err) => {
+                let good = match read_text_opt(last_good_path(cfg)) {
+                    .Some(t) => t,
+                    .None => "",
+                }
+                msgs = match parse_transcript(good) {
+                    .Ok(v) => v,
+                    .Err(_) => Vec.new(),
+                }
+                startup_note = "[harness] transcript.json edit rejected: ${err}. Restored last good transcript."
+            }
+        },
+        .None => match read_text_opt(last_good_path(cfg)) {
+            .Some(good) => match parse_transcript(good) {
+                .Ok(v) => if v.len() > 0 { msgs = v },
+                .Err(_) => (),
+            },
+            .None => (),
+        },
+    }
+    if !startup_note.is_empty() {
+        msgs.push(user_message_json(startup_note))
+        match append_session(cfg, mut lines, event_transcript_edit(startup_note)) {
+            .Err(e) => return html_response(move render_page(cfg, lines, e)),
+            .Ok(_) => (),
+        }
+    }
+    msgs.push(user_message_json(expanded))
     let user_line = event_user(msg)
     match append_line(cfg.session_path, mut lines, user_line) {
         .Err(e) => return html_response(move render_page(cfg, lines, e)),
         .Ok(_) => (),
     }
-    match run_agent(cfg, mut lines) {
-        .Err(e) => html_response(move render_page(cfg, lines, e)),
+    match run_agent(cfg, msgs, mut lines) {
+        .Err(e) => html_response(move render_page(cfg, load_lines(cfg.session_path), e)),
         .Ok(_) => redirect_home(),
     }
 }
@@ -478,7 +1208,7 @@ fn handle_get(cfg: Config) -> http.Response needs { std.sys.Fs } {
     html_response(move page)
 }
 
-layer HarnessApp: http.App needs { std.sys.Fs, std.sys.Env, std.sys.Process, http.Client } {
+layer HarnessApp: http.App needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, http.Client } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(http.Method.Get, "/", 0)?
         b.add(http.Method.Post, "/", 1)?
@@ -492,7 +1222,7 @@ layer HarnessApp: http.App needs { std.sys.Fs, std.sys.Env, std.sys.Process, htt
             0 => handle_get(cfg),
             1 => handle_post(req, cfg),
             2 => {
-                match reset_session(cfg.session_path) {
+                match reset_conversation(cfg) {
                     .Err(e) => html_response(move render_page(cfg, Vec.new(), e)),
                     .Ok(_) => redirect_home(),
                 }
@@ -525,18 +1255,20 @@ fn serve_web() -> u8 needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.R
 @std.Json(deny_unknown_fields)
 struct BashArgs {
     command: str,
+    timeout_s: Option<u64> = .None,
     timeout_ms: Option<u64> = .None,
 }
 
 fn mcp_tool_schema() -> str {
-    r#"{"type":"object","properties":{"command":{"type":"string","description":"Bash command to execute."},"timeout_ms":{"type":"integer","description":"Optional timeout in milliseconds."}},"required":["command"]}"#
+    r#"{"type":"object","properties":{"command":{"type":"string","description":"Bash command to execute."},"timeout_s":{"type":"integer","description":"Optional timeout in seconds for this call."},"timeout_ms":{"type":"integer","description":"Optional timeout in milliseconds (compatibility)."}},"required":["command"]}"#
 }
 
-fn mcp_serve() -> u8 needs { std.sys.Stdio, std.sys.Process, std.sys.Env } {
+fn mcp_serve() -> u8 needs { std.sys.Stdio, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
     let cfg = load_config()
+    let out_index: u64 = 0
     try {
         let schema = mcp.Schema.parse(mcp_tool_schema())?
-        let tool = mcp.Tool.new("bash", "Run a bash command and return exit_code, timed_out, stdout and stderr.", move schema)
+        let tool = mcp.Tool.new("bash", "Run a bash command and return exit_code, timed_out, elapsed_ms, output_path and combined output.", move schema)
         let catalog = mcp.Catalog.new(tools: [tool])?
         let session = mcp.Session.new(mcp.Session.Config.new("blood-harness", "0.1.0"), move catalog)?
         let runner = mcp.stdio.Runner.new()
@@ -545,11 +1277,16 @@ fn mcp_serve() -> u8 needs { std.sys.Stdio, std.sys.Process, std.sys.Env } {
                 .CallTool(call) => {
                     let out = match try call.decode<BashArgs>() {
                         .Ok(args) => {
-                            let timeout = match args.timeout_ms {
-                                .Some(v) => v,
-                                .None => cfg.bash_timeout_ms,
+                            let timeout = match args.timeout_s {
+                                .Some(v) => v * 1000,
+                                .None => match args.timeout_ms {
+                                    .Some(v) => v,
+                                    .None => cfg.bash_timeout_ms,
+                                },
                             }
-                            let result = run_bash(args.command, timeout, cfg.cwd)
+                            let out_path = "${outputs_dir(cfg)}/mcp-${out_index}.txt"
+                            out_index += 1
+                            let result = run_bash(args.command, timeout, cfg.cwd, out_path)
                             let text = bash_result_text(result)
                             mcp.Tool.Result.text(move text)
                         }
@@ -600,7 +1337,7 @@ fn skills_cmd(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
 }
 
 fn print_help() -> Result<(), str> needs { std.sys.Stdio } {
-    let text = "blood-harness — minimal Blood agent harness\n\nUsage:\n  blood-harness [serve]      serve the black/white web UI (BLOOD_HARNESS_PORT, default 8787)\n  blood-harness mcp          run the MCP stdio server exposing the single bash tool\n  blood-harness skills [dir] list skills/<name>/SKILL.md\n  blood-harness mcp-client list <program> [args...]   list tools of an MCP stdio server\n  blood-harness mcp-client call <tool> <json> <program> [args...]  call an MCP tool\n  blood-harness help         show this help\n\nEnvironment:\n  BLOOD_HARNESS_BASE_URL     OpenAI-compatible base URL (default https://api.openai.com/v1)\n  BLOOD_HARNESS_API_KEY      API key (fallback OPENAI_API_KEY)\n  BLOOD_HARNESS_MODEL        model id (default gpt-4o-mini)\n  BLOOD_HARNESS_SESSION      JSONL session path (default .blood-harness/session.jsonl)\n  BLOOD_HARNESS_CWD          bash working directory\n  BLOOD_HARNESS_PORT         web UI port (default 8787)\n  BLOOD_HARNESS_BASH_TIMEOUT_MS  bash timeout in ms (default 30000)\n"
+    let text = "blood-harness — minimal Blood agent harness\n\nUsage:\n  blood-harness [serve]      serve the black/white web UI (BLOOD_HARNESS_PORT, default 8787)\n  blood-harness mcp          run the MCP stdio server exposing the single bash tool\n  blood-harness skills [dir] list skills/<name>/SKILL.md\n  blood-harness mcp-client list <program> [args...]   list tools of an MCP stdio server\n  blood-harness mcp-client call <tool> <json> <program> [args...]  call an MCP tool\n  blood-harness help         show this help\n\nEnvironment:\n  BLOOD_HARNESS_BASE_URL     OpenAI-compatible base URL (default https://api.openai.com/v1)\n  BLOOD_HARNESS_API_KEY      API key (fallback OPENAI_API_KEY)\n  BLOOD_HARNESS_MODEL        model id (default gpt-4o-mini)\n  BLOOD_HARNESS_SESSION      JSONL session path (default .blood-harness/session.jsonl)\n  BLOOD_HARNESS_CWD          bash working directory\n  BLOOD_HARNESS_SKILLS       skills directory (default skills)\n  BLOOD_HARNESS_PORT         web UI port (default 8787)\n  BLOOD_HARNESS_BASH_TIMEOUT_MS  bash timeout in ms (default 30000)\n"
     std.sys.Stdio.write_out(text) catch {
         std.sys.IoError { kind, .. } => return .Err(kind.message()),
     }
@@ -832,9 +1569,9 @@ test "json roundtrip session event" {
     let line = event_user("hello \"world\"\nnext")
     assert event_str(line, "kind") == "user"
     assert event_str(line, "text") == "hello \"world\"\nnext"
-    let msg = event_to_message_json(line) catch { err => fail err }
-    assert msg.contains("\"role\":\"user\"")
-    assert msg.contains("hello")
+    let meter = event_meter("[harness] turn 1")
+    assert event_str(meter, "kind") == "meter"
+    assert event_i64(meter, "exit_code") == 0
 }
 
 test "model request includes system, history and bash tool" {
@@ -842,27 +1579,75 @@ test "model request includes system, history and bash tool" {
         base_url: "http://127.0.0.1:16000/v1",
         api_key: "",
         model: "test-model",
-        session_path: "/tmp/does-not-matter",
+        session_path: "/tmp/does-not-matter/session.jsonl",
         cwd: "",
         port: 8787,
         bash_timeout_ms: 30000,
+        skills_dir: "",
     }
-    let lines = Vec.new()
-    lines.push(event_user("run pwd"))
-    let body = model_request_body(cfg, lines) catch { err => fail err }
+    let sys = build_system_prompt(cfg, Vec.new(), "", Vec.new())
+    let msgs = Vec.new()
+    msgs.push(user_message_json("run pwd"))
+    let body = model_request_body(cfg, sys, msgs)
     assert body.contains("\"model\":\"test-model\"")
     assert body.contains("\"name\":\"bash\"")
+    assert body.contains("timeout_s")
     assert body.contains("run pwd")
 }
 
+test "prompt omits skill word when no skills exist" {
+    let cfg = Config {
+        base_url: "http://x",
+        api_key: "",
+        model: "m",
+        session_path: "/tmp/.blood-harness/session.jsonl",
+        cwd: "",
+        port: 8787,
+        bash_timeout_ms: 1000,
+        skills_dir: "",
+    }
+    let sys = build_system_prompt(cfg, Vec.new(), "", Vec.new())
+    assert sys.contains(".blood-harness/transcript.json")
+    assert sys.contains("Reply without a tool call to finish")
+    assert sys.contains("<environment>")
+    assert !std.text.ascii_lower_str(sys).contains("skill")
+}
+
+test "prompt lists default-visible skills and hides manual-only" {
+    let cfg = Config {
+        base_url: "http://x",
+        api_key: "",
+        model: "m",
+        session_path: "/tmp/.blood-harness/session.jsonl",
+        cwd: "",
+        port: 8787,
+        bash_timeout_ms: 1000,
+        skills_dir: "",
+    }
+    let skills = Vec.new()
+    skills.push(Skill { name: "demo", description: "Demo helper", path: "skills/demo/SKILL.md", manual_only: false })
+    skills.push(Skill { name: "secret", description: "Hidden helper", path: "skills/secret/SKILL.md", manual_only: true })
+    let sys = build_system_prompt(cfg, skills, "Project rules.", Vec.new())
+    assert sys.contains("<project_instructions>")
+    assert sys.contains("Project rules.")
+    assert sys.contains("- demo: Demo helper — skills/demo/SKILL.md")
+    assert !sys.contains("secret")
+    assert sys.contains("<skills>")
+    let only_hidden = Vec.new()
+    only_hidden.push(Skill { name: "secret", description: "Hidden helper", path: "skills/secret/SKILL.md", manual_only: true })
+    let sys2 = build_system_prompt(cfg, only_hidden, "", Vec.new())
+    assert !std.text.ascii_lower_str(sys2).contains("skill")
+}
+
 test "parses model turn with bash tool call" {
-    let raw = r#"{"choices":[{"message":{"role":"assistant","content":"running","reasoning_content":"think","tool_calls":[{"id":"call_1","type":"function","function":{"name":"bash","arguments":"{\"command\":\"echo hi\"}"}}]}}]}"#
+    let raw = r#"{"choices":[{"message":{"role":"assistant","content":"running","reasoning_content":"think","tool_calls":[{"id":"call_1","type":"function","function":{"name":"bash","arguments":"{\"command\":\"echo hi\",\"timeout_s\":3}"}}]}}]}"#
     let turn = parse_model_turn(raw) catch { err => fail err }
     assert turn.content == "running"
     assert turn.reasoning == "think"
     assert turn.tool_calls.len() == 1
     assert turn.tool_calls[0].command == "echo hi"
-    let line = event_assistant(turn, 1)
+    assert turn.tool_calls[0].timeout_ms == 3000
+    let line = event_assistant_with(turn, 1, 0, 0, 0, 0)
     assert event_str(line, "kind") == "assistant"
 }
 
@@ -873,22 +1658,39 @@ test "parses plain answer" {
     assert turn.tool_calls.len() == 0
 }
 
+test "parses usage with cached tokens" {
+    let raw = r#"{"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15,"prompt_tokens_details":{"cached_tokens":2}}}"#
+    let usage = parse_usage(raw)
+    assert usage.present
+    assert usage.prompt_tokens == 10
+    assert usage.completion_tokens == 5
+    assert usage.cached_tokens == 2
+    assert usage.total_tokens == 15
+    let empty = parse_usage("{}")
+    assert !empty.present
+}
+
 test "render page is server rendered black and white only" {
     let cfg = Config {
         base_url: "http://x",
         api_key: "",
         model: "m",
-        session_path: "/tmp/s",
+        session_path: "/tmp/s/session.jsonl",
         cwd: "",
         port: 8787,
         bash_timeout_ms: 1000,
+        skills_dir: "",
     }
     let lines = Vec.new()
     lines.push(event_user("<hi>"))
+    lines.push(event_meter("[harness] turn 2 | context 12 tok | in 10 / out 2 | elapsed 20ms"))
+    lines.push(event_transcript_edit("adopted model transcript edit (2 messages)"))
     let page = render_page(cfg, lines, "")
     assert page.contains("<!doctype html>")
     assert page.contains("&lt;hi&gt;")
     assert page.contains("method=\"post\"")
+    assert page.contains("[harness] turn 2")
+    assert page.contains("transcript")
     assert !page.contains("<script")
 }
 
@@ -898,24 +1700,135 @@ test "list skills finds SKILL.md" {
         std.sys.Fs.make_dir_all("${dir}/skills/demo") catch { err => fail err }
         std.sys.write_text("${dir}/skills/demo/SKILL.md", "# demo") catch { err => fail err }
         let found = list_skills("${dir}/skills")
-        assert found.len() == 1
-        assert found[0].contains("demo")
-    }
-}
-test "run_bash captures stdout stderr and exit code" {
-    provide { std.sys.Host } {
-        let out = run_bash("printf hi; printf err >&2; exit 3", 5000, "")
-        assert out.exit_code == 3
-        assert !out.timed_out
-        assert out.stdout == "hi"
-        assert out.stderr == "err"
+        assert found.len() >= 1
+        let has_demo = false
+        for i in 0..found.len() {
+            if found[i].contains("demo") { has_demo = true }
+        }
+        assert has_demo
     }
 }
 
-test "run_bash reports timeout" {
+test "loads skill metadata and expands manual skill text" {
     provide { std.sys.Host } {
-        let out = run_bash("sleep 2", 100, "")
+        let dir = "/tmp/blood-harness-test-skills-meta"
+        std.sys.Fs.make_dir_all("${dir}/skills/demo") catch { err => fail err }
+        std.sys.Fs.make_dir_all("${dir}/skills/secret") catch { err => fail err }
+        std.sys.write_text("${dir}/skills/demo/SKILL.md", "---\nname: demo\ndescription: Demo skill\n---\n# Demo\nBody line\n") catch { err => fail err }
+        std.sys.write_text("${dir}/skills/secret/SKILL.md", "---\nname: secret\ndescription: Manual only\ndisable-model-invocation: true\n---\n# Secret\nFull manual body\n") catch { err => fail err }
+        let cfg = Config {
+            base_url: "http://x",
+            api_key: "",
+            model: "m",
+            session_path: "${dir}/.blood-harness/session.jsonl",
+            cwd: "",
+            port: 8787,
+            bash_timeout_ms: 1000,
+            skills_dir: "${dir}/skills",
+        }
+        let skills = load_skills(cfg)
+        assert skills.len() == 2
+        let manual_seen = false
+        let demo_seen = false
+        for i in 0..skills.len() {
+            if skills[i].name == "secret" && skills[i].manual_only { manual_seen = true }
+            if skills[i].name == "demo" && !skills[i].manual_only && skills[i].description == "Demo skill" { demo_seen = true }
+        }
+        assert manual_seen
+        assert demo_seen
+        match expand_manual_command(cfg, "/skill:secret do the task", skills) {
+            .Ok(text) => {
+                assert text.contains("<skill name=\"secret\"")
+                assert text.contains("Full manual body")
+                assert text.contains("do the task")
+                assert !text.contains("disable-model-invocation")
+            }
+            .Err(_) => assert false,
+        }
+        match expand_manual_command(cfg, "/skill:missing x", skills) {
+            .Ok(_) => assert false,
+            .Err(e) => assert e.contains("unknown skill"),
+        }
+    }
+}
+
+test "transcript parse adopt and rollback" {
+    let raw = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"},{\"role\":\"assistant\",\"content\":\"ok\"}]}\n"
+    let msgs = match parse_transcript(raw) {
+        .Ok(v) => v,
+        .Err(_) => assert false,
+    }
+    assert msgs.len() == 2
+    let formatted = transcript_text(msgs)
+    assert formatted.contains("\"messages\"")
+    match parse_transcript("{broken") {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.contains("invalid JSON"),
+    }
+    match parse_transcript("{\"messages\":[{\"content\":\"no role\"}]}") {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.contains("role"),
+    }
+    let edited = match parse_transcript("{\"messages\":[{\"role\":\"user\",\"content\":\"edited\"}]}") {
+        .Ok(v) => v,
+        .Err(_) => assert false,
+    }
+    assert edited.len() == 1
+    assert edited[0].contains("edited")
+}
+
+test "meter line format" {
+    assert format_meter(2, 120, 100, 20, 0, 350) == "[harness] turn 2 | context 120 tok | in 100 / out 20 | elapsed 350ms"
+    assert format_meter(1, 10, 8, 2, 4, 15).contains("cached 4")
+}
+
+test "parses named MCP servers and builds prompt note" {
+    let servers = parse_mcp_servers("{\"servers\":{\"fs\":{\"command\":\"npx\",\"args\":[\"-y\",\"server-fs\"]}}}")
+    assert servers.len() == 1
+    assert servers[0].name == "fs"
+    assert servers[0].command == "npx"
+    assert servers[0].args == "-y server-fs"
+    let cfg = Config {
+        base_url: "http://x",
+        api_key: "",
+        model: "m",
+        session_path: "/tmp/.blood-harness/session.jsonl",
+        cwd: "",
+        port: 8787,
+        bash_timeout_ms: 1000,
+        skills_dir: "",
+    }
+    let sys = build_system_prompt(cfg, Vec.new(), "", servers)
+    assert sys.contains("<mcp_servers>")
+    assert sys.contains("mcp-client list npx -y server-fs")
+    assert sys.contains("mcp-client call <tool> <json-args> npx -y server-fs")
+}
+
+test "run_bash captures combined output and saves it" {
+    provide { std.sys.Host } {
+        let out_path = "/tmp/blood-harness-test-out.txt"
+        let out = run_bash("printf hi; printf err >&2; exit 3", 5000, "", out_path)
+        assert out.exit_code == 3
+        assert !out.timed_out
+        assert out.output.contains("hi")
+        assert out.output.contains("err")
+        assert out.output_path == out_path
+        let text = std.sys.Fs.read_text(out_path) catch { err => fail err }
+        assert text.contains("hi")
+        assert text.contains("err")
+    }
+}
+
+test "run_bash timeout keeps partial output and kills group" {
+    provide { std.sys.Host } {
+        let out_path = "/tmp/blood-harness-test-timeout.txt"
+        let out = run_bash("printf start; (sleep 2 & wait); printf never", 150, "", out_path)
         assert out.timed_out
         assert out.exit_code == 124
+        assert out.output.contains("start")
+        assert !out.output.contains("never")
+        assert out.elapsed_ms < 1500
+        let text = std.sys.Fs.read_text(out_path) catch { err => fail err }
+        assert text.contains("start")
     }
 }

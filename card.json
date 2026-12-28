@@ -1,0 +1,40 @@
+{
+  "pin": {
+    "file": "card.json",
+    "revision": "81b7016",
+    "turn": "owner-agreed-self-editable-context"
+  },
+  "picture": "blood-harness: dynamic prompt (sections only when present), model-editable transcript.json with rollback note, [harness] meter after every turn, bash parity (timeout_s, own group, combined output, saved outputs), task context and named MCP config, black/white UI showing meter and transcript edits",
+  "result": "blood-harness P0 and P1 implemented, tested and smoke-verified; prompt stays minimal and gains sections only when relevant",
+  "changes": [
+    "main.blood: dynamic prompt builder, skill frontmatter catalog, /skill:name expansion, editable transcript.json with last_good and rollback, meter line after each turn, bash parity, first-message context, MCP named config, UI meter and transcript-edit events",
+    "README.md and AGENTS.md: new env and transcript/context/MCP docs",
+    "scripts/smoke_fake_model.py: fake OpenAI smoke for transcript edits, rollback and meter",
+    "TZ.md, TODO.md, tasks/, scenarios/, docs/contracts/harness.md, card.json, ledger.jsonl"
+  ],
+  "stays": [
+    "one bash tool",
+    "black/white server-rendered HTML without JavaScript frameworks",
+    "append-only JSONL session journal for UI history",
+    "skills/** unloaded in package.blood",
+    "zero lint findings and no committed binary"
+  ],
+  "poc": "fake OpenAI smoke proves transcript edit adoption, broken JSON and API rejection rollback with note, and meter events",
+  "mvp": "serve web UI and talk to a real OpenAI-compatible model with dynamic prompt, editable transcript and meter",
+  "risks": [
+    "transcript edits during a tool call must survive the harness writing tool results",
+    "a broken or API-rejected transcript edit must roll back to last_good with a model-visible note"
+  ],
+  "assumptions": [
+    "transcript.json stores OpenAI chat messages as {\"messages\":[...]} excluding the system prompt",
+    "skills catalog is default-visible skills only; disable-model-invocation: true hides a skill from the catalog and /skill:name injects its full text into the user message",
+    "MCP servers stay CLI-reachable through mcp-client and are listed in the prompt only when .blood-harness/mcp.json exists"
+  ],
+  "acceptance": [
+    "blood-0.0.25 test passes with tests for prompt conditionality, skills, transcript rollback, meter and bash timeout",
+    "blood-0.0.25 check and lint pass with zero lint findings",
+    "blood-0.0.25 build succeeds",
+    "scripts/smoke_fake_model.py passes for transcript edit adoption, broken JSON rollback and API rejection rollback",
+    "real model smoke through the web UI shows meter and transcript edit events"
+  ]
+}

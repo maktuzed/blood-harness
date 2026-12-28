@@ -1,0 +1,16 @@
+{"ts": 1798456420, "action": "card", "task": "card", "status": "pinned", "note": "card.json | 81b7016 | owner-agreed-self-editable-context"}
+{"ts": 1798457108, "action": "start", "task": "01", "status": "active", "note": "started 01"}
+{"ts": 1798457109, "action": "pass", "task": "01", "status": "clean", "note": "clean pass 1: blood-0.0.25 test 16 passed; smoke PASS; prompt/skills verified"}
+{"ts": 1798457110, "action": "pass", "task": "01", "status": "clean", "note": "clean pass 2: blood-0.0.25 test 16 passed; smoke PASS; prompt/skills verified"}
+{"ts": 1798457111, "action": "review", "task": "01", "status": "accept", "note": "accepted: dynamic prompt, manual-only catalog and /skill expansion match G1"}
+{"ts": 1798457112, "action": "done", "task": "01", "status": "done", "note": "`blood-0.0.25 test` (16 passed, 0 failed) + `python3 scripts/smoke_fake_model.py` (PASS: 28 journal events, 8 meters, 4 edits) | prompt has no `skill` with no visible skills, manual-only catalog hidden, `/skill:manual` expands full text, unknown `/skill:missing` returns 400 before model | fake OpenAI endpoint in smoke; unit tests run with blood-0.0.25"}
+{"ts": 1798457113, "action": "start", "task": "02", "status": "active", "note": "started 02"}
+{"ts": 1798457114, "action": "pass", "task": "02", "status": "clean", "note": "clean pass 1: smoke PASS 28 events 8 meters 4 edits; broken JSON and API rejection rollbacks verified"}
+{"ts": 1798457115, "action": "pass", "task": "02", "status": "clean", "note": "clean pass 2: smoke PASS 28 events 8 meters 4 edits; broken JSON and API rejection rollbacks verified"}
+{"ts": 1798457116, "action": "review", "task": "02", "status": "accept", "note": "accepted: transcript adoption, last_good rollback and meter match G2"}
+{"ts": 1798457117, "action": "done", "task": "02", "status": "done", "note": "`python3 scripts/smoke_fake_model.py` (PASS: 28 journal events, 8 meters, 4 edits) + `blood-0.0.25 test` (16 passed, 0 failed) | adopted transcript edit sent next, broken JSON and 4xx edits roll back to last_good with `[harness]` notes, meter emitted after every turn | fake OpenAI endpoint; real model smoke observed 4 adopted edits and 12 meters via web UI"}
+{"ts": 1798457118, "action": "start", "task": "03", "status": "active", "note": "started 03"}
+{"ts": 1798457119, "action": "pass", "task": "03", "status": "clean", "note": "clean pass 1: check ok; lint 0 findings; 16 tests passed; build ok; smoke PASS; real UI smoke meter and edit events"}
+{"ts": 1798457120, "action": "pass", "task": "03", "status": "clean", "note": "clean pass 2: check ok; lint 0 findings; 16 tests passed; build ok; smoke PASS; real UI smoke meter and edit events"}
+{"ts": 1798457121, "action": "review", "task": "03", "status": "accept", "note": "accepted: bash parity, context, MCP note and UI events match G3"}
+{"ts": 1798457122, "action": "done", "task": "03", "status": "done", "note": "`blood-0.0.25 check && blood-0.0.25 lint && blood-0.0.25 test && blood-0.0.25 build` + `python3 scripts/smoke_fake_model.py` | check ok; 0 lint findings; 16 tests passed; build ok; smoke PASS; mcp-client timeout_ms returned exit 124 with partial output; real farm-16k UI smoke rendered meter and transcript-edit events | local toolchain blood-0.0.25; MCP smoke used local binary; real model limited to max 12 steps"}

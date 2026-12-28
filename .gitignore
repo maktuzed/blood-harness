@@ -7,3 +7,4 @@
 *.o
 *.obj
 /blood_harness
+.blood-harness/
