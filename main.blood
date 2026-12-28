@@ -1234,6 +1234,12 @@ layer HarnessApp: http.App needs { std.sys.Fs, std.sys.Env, std.sys.Process, std
 
 fn serve_web() -> u8 needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } {
     let cfg = load_config()
+    std.sys.Stdio.write_out("bloodharness: http://127.0.0.1:${cfg.port}/\n") catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("blood-harness: cannot print URL: ${kind.message()}")
+            return 1
+        }
+    }
     let client_cfg = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
     provide { http.DnsLookup, http.ClientFetch(client_cfg), HarnessApp } {
         let code = http.serve(cfg.port) catch {

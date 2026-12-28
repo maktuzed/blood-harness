@@ -24,6 +24,31 @@ blood-0.0.25 test
 blood-0.0.25 build        # -> ./blood_harness
 ```
 
+## Запуск одной командой
+
+После сборки установите launcher в `~/.local/bin` (каталог уже в `PATH`):
+
+```sh
+ln -sfn "$(pwd)/bloodharness" ~/.local/bin/bloodharness
+```
+
+Теперь из любой директории проекта:
+
+```sh
+bloodharness              # запустит сервер и напечатает локальную ссылку
+# bloodharness: http://127.0.0.1:8787/
+```
+
+Откройте напечатанную ссылку в браузере. Сервер работает в текущей директории, поэтому `bash` и `AGENTS.md` относятся к проекту, откуда вы запустили команду; состояние лежит в `./.blood-harness/`. Остановить сервер — `Ctrl+C`.
+
+Настройки по умолчанию (URL API, ключ, модель) launcher читает из `~/.config/bloodharness/env` (можно переопределить путь через `BLOODHARNESS_ENV`). Если `BLOOD_HARNESS_SKILLS` не задан, используется каталог `skills/` из репозитория. Другие режимы работают как раньше:
+
+```sh
+bloodharness help
+bloodharness skills
+BLOOD_HARNESS_PORT=8788 bloodharness
+```
+
 ## Веб-интерфейс
 
 ```sh
