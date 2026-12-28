@@ -50,3 +50,10 @@ Audit date: 2026-07-01 (local workspace).
 
 - `bloodharness` now supervises the serve process: watches `main.blood`, `package.blood` and `package.lock`; on change it rebuilds with `blood-0.0.25 build` and restarts the server on the same port.
 - Verified by touching `main.blood` while the server ran: two URL announcements, rebuild succeeded, `/health` worked before and after. `BLOODHARNESS_NO_RELOAD=1` disables the watcher.
+
+
+## UI redesign pass
+
+- Reworked the black/white server-rendered UI: 272px sidebar with brand mark, ghost new-chat button, active session card, counts and footer; sticky topbar; conversational bubbles with assistant avatar and markdown rendering (headings, lists, inline code, fenced code blocks); compact meter/transcript notes; centered empty state; mobile horizontal session strip; native textarea growth via `field-sizing: content` where supported.
+- All content escaped; fenced code and inline code remain plain escaped HTML inside `<pre>/<code>`, no scripts.
+- Added markdown unit test (20 tests total); check ok, 0 lint findings, build ok, fake smoke PASS.
