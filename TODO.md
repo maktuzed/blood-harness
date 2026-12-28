@@ -20,3 +20,8 @@ Status: `[ ]` pending, `[-]` active, `[x]` done, `[!]` blocked.
 
 - [x] 04 Production hardening: persisted errors, tool validation, retries and health -- `tasks/04-hardening.md` -- G1,G2,G3 -> G4 -- `scenarios/hardening.feature`
   Bad paths: unknown tool executes bash, final API error vanishes on reload, timeout_s overflows, transient 500 not retried or health/headers missing (`TZ.md §3 FR-07, FR-08, FR-09, FR-12`).
+
+## Stage P3 -- sessions and native UI
+
+- [x] 05 Multi-session sidebar and responsive server-rendered UI -- `tasks/05-sessions-ui.md` -- G4 -> G5 -- `scenarios/sessions.feature`
+  Bad paths: session id escapes storage, unknown session opens, new session shares state with default, sidebar missing links or script added (`TZ.md §3 FR-08, §4 NFR-01, NFR-02`).

@@ -302,7 +302,37 @@ def main() -> int:
         assert "<script" not in page
         assert "adopted model transcript edit" in page
         assert "class=\"error\"" in page and "model HTTP 400" in page
-        print(f"PASS fake model smoke: {len(events)} journal events, {len(meters)} meters, {len(edits)} edits, {len(errors)} errors")
+
+        # 10. New session gets its own state, appears in the sidebar, and can be reset.
+        default_before = (workdir / ".blood-harness" / "session.jsonl").read_text(encoding="utf-8")
+        opener = urllib.request.build_opener()
+        req_new = urllib.request.Request(f"http://127.0.0.1:{port}/new", data=b"", method="POST")
+        with opener.open(req_new, timeout=10) as res:
+            new_page = res.read().decode("utf-8")
+            new_path = urllib.parse.urlparse(res.geturl()).path
+        sid = new_path.rstrip("/").split("/")[-1]
+        assert new_path.startswith("/s/") and sid, new_path
+        assert "class=\"sessions\"" in new_page
+        assert f'href="/s/{sid}"' in new_page, new_page
+        assert f'action="/s/{sid}"' in new_page, new_page
+        data = urllib.parse.urlencode({"message": "fresh session case"}).encode("utf-8")
+        req_msg = urllib.request.Request(f"http://127.0.0.1:{port}/s/{sid}", data=data, method="POST")
+        with opener.open(req_msg, timeout=20) as res:
+            res.read()
+        new_journal = workdir / ".blood-harness" / "sessions" / sid / "session.jsonl"
+        new_journal_text = new_journal.read_text(encoding="utf-8")
+        assert "fresh session case" in new_journal_text and '"text":"fallback-ok"' in new_journal_text
+        assert "fresh session case" not in (workdir / ".blood-harness" / "session.jsonl").read_text(encoding="utf-8")
+        root_page = urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=5).read().decode("utf-8")
+        assert f'href="/s/{sid}"' in root_page and "fresh session case" in root_page
+        req_reset = urllib.request.Request(f"http://127.0.0.1:{port}/s/{sid}/reset", data=b"", method="POST")
+        with opener.open(req_reset, timeout=10) as res:
+            reset_page = res.read().decode("utf-8")
+        assert "fresh session case" not in new_journal.read_text(encoding="utf-8")
+        assert "fresh session case" not in reset_page
+        assert (workdir / ".blood-harness" / "session.jsonl").read_text(encoding="utf-8") == default_before
+
+        print(f"PASS fake model smoke: {len(events)} journal events, {len(meters)} meters, {len(edits)} edits, {len(errors)} errors, session switch ok")
         return 0
     finally:
         proc.terminate()

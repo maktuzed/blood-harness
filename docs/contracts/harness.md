@@ -42,3 +42,12 @@
 - `<skills>` appears only when at least one default-visible skill exists and contains `name: description — path`.
 - `<project_instructions>` appears only when `AGENTS.md` exists; `<mcp_servers>` only when the named config lists servers.
 - If no default-visible skill exists and project instructions/MCP do not mention skills, the prompt contains no word `skill`.
+
+
+## Sessions and UI
+
+- Default session id `default` uses `BLOOD_HARNESS_SESSION` and its parent directory for transcript, last_good and outputs.
+- Named session ids match `[A-Za-z0-9_-]{1,64}` and live at `<base-dir>/sessions/<id>/session.jsonl`; transcript, last_good and `log/outputs/` are siblings in that session directory.
+- Routes: `GET /`, `GET /s/<id>`, `POST /`, `POST /s/<id>`, `POST /new`, `POST /reset`, `POST /s/<id>/reset`, `GET /health`.
+- The sidebar lists `default` plus existing named sessions with the first user message as title and user-message count; active session is highlighted. HTML stays server-rendered without `<script>` and keeps black/white styling with system fonts and sticky composer.
+- Invalid/unknown session ids return 404 and cannot escape `<base-dir>/sessions/`.

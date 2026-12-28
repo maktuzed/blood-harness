@@ -36,3 +36,11 @@ Audit date: 2026-07-01 (local workspace).
 - Model requests retry network, 408, 429 and 5xx up to 3 attempts with 200/400 ms backoff; POST body capped at 1 MiB.
 - Added `GET /health` (`{"ok":true}`) and UI headers `Content-Security-Policy`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `Cache-Control: no-store`.
 - Two clean runs: check ok, lint 0 findings, 18 tests passed, build ok, fake smoke PASS (39 events, 11 meters, 4 edits, 1 error).
+
+
+## Sessions and UI pass (task 05)
+
+- Added left sidebar listing `main` and named sessions with first-message titles and turn counts; `+ Новый чат` creates isolated `<session-dir>/sessions/<id>/` state; switching and reset use native links/forms.
+- Routes: `GET/POST /s/<id>`, `POST /new`, `POST /s/<id>/reset`; invalid/missing ids return 404 and are validated against `[A-Za-z0-9_-]{1,64}`.
+- Redesigned responsive black/white CSS with system font, sticky composer, scroll anchor, focus states, dark mode; still no `<script>`.
+- Two clean runs: check ok, 0 lint findings, 19 tests passed, build ok, fake smoke PASS with session switch ok.
