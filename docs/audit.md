@@ -57,3 +57,9 @@ Audit date: 2026-07-01 (local workspace).
 - Reworked the black/white server-rendered UI: 272px sidebar with brand mark, ghost new-chat button, active session card, counts and footer; sticky topbar; conversational bubbles with assistant avatar and markdown rendering (headings, lists, inline code, fenced code blocks); compact meter/transcript notes; centered empty state; mobile horizontal session strip; native textarea growth via `field-sizing: content` where supported.
 - All content escaped; fenced code and inline code remain plain escaped HTML inside `<pre>/<code>`, no scripts.
 - Added markdown unit test (20 tests total); check ok, 0 lint findings, build ok, fake smoke PASS.
+
+
+## Caret/placeholder polish
+
+- Removed `-webkit-font-smoothing:antialiased` and `text-rendering:optimizeLegibility` to keep text crisp on non-Retina displays.
+- Hid the caret while the textarea shows its placeholder (`:placeholder-shown`), so the white caret no longer collides with «На…» visually; reduced focus ring from 3px to 1px.
