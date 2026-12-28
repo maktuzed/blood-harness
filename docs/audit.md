@@ -44,3 +44,9 @@ Audit date: 2026-07-01 (local workspace).
 - Routes: `GET/POST /s/<id>`, `POST /new`, `POST /s/<id>/reset`; invalid/missing ids return 404 and are validated against `[A-Za-z0-9_-]{1,64}`.
 - Redesigned responsive black/white CSS with system font, sticky composer, scroll anchor, focus states, dark mode; still no `<script>`.
 - Two clean runs: check ok, 0 lint findings, 19 tests passed, build ok, fake smoke PASS with session switch ok.
+
+
+## Dev auto-reload
+
+- `bloodharness` now supervises the serve process: watches `main.blood`, `package.blood` and `package.lock`; on change it rebuilds with `blood-0.0.25 build` and restarts the server on the same port.
+- Verified by touching `main.blood` while the server ran: two URL announcements, rebuild succeeded, `/health` worked before and after. `BLOODHARNESS_NO_RELOAD=1` disables the watcher.

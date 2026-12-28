@@ -1,5 +1,6 @@
 #!/bin/sh
-# Launcher for blood-harness: `bloodharness` starts the local web UI and prints its URL.
+# Launcher for blood-harness: starts the local web UI, prints its URL, and
+# automatically rebuilds + restarts the server when main.blood or package files change.
 set -eu
 
 ROOT=$(CDPATH= cd -- "$(dirname -- "$(readlink -f -- "$0")")" && pwd)
@@ -23,4 +24,70 @@ if [ ! -x "$BIN" ]; then
     exit 1
 fi
 
-exec "$BIN" "$@"
+# Non-serve subcommands (help, skills, mcp, mcp-client) run once.
+if [ "$#" -gt 0 ] && [ "$1" != "serve" ]; then
+    exec "$BIN" "$@"
+fi
+
+# Disable hot reload when explicitly requested.
+if [ "${BLOODHARNESS_NO_RELOAD:-0}" = "1" ]; then
+    exec "$BIN" "$@"
+fi
+
+if ! command -v blood-0.0.25 >/dev/null 2>&1; then
+    exec "$BIN" "$@"
+fi
+
+signature() {
+    stat -c '%y:%s' "$ROOT/main.blood" "$ROOT/package.blood" "$ROOT/package.lock" 2>/dev/null || true
+}
+
+child_pid=""
+cleanup() {
+    if [ -n "$child_pid" ]; then
+        kill "$child_pid" 2>/dev/null || true
+        wait "$child_pid" 2>/dev/null || true
+        child_pid=""
+    fi
+}
+trap cleanup EXIT
+trap 'cleanup; exit 0' INT TERM
+
+start_server() {
+    "$BIN" serve &
+    child_pid=$!
+}
+
+if [ "$ROOT/main.blood" -nt "$BIN" ] || [ "$ROOT/package.blood" -nt "$BIN" ]; then
+    echo "[bloodharness] source newer than binary, building..." >&2
+    if ! (cd "$ROOT" && blood-0.0.25 build); then
+        echo "[bloodharness] build failed; keeping existing binary" >&2
+    fi
+fi
+
+sig=$(signature)
+start_server
+
+while :; do
+    sleep 0.4
+    if [ -n "$child_pid" ] && ! kill -0 "$child_pid" 2>/dev/null; then
+        status=0
+        wait "$child_pid" 2>/dev/null || status=$?
+        child_pid=""
+        exit "$status"
+    fi
+    new_sig=$(signature)
+    if [ "$new_sig" != "$sig" ]; then
+        sig=$new_sig
+        echo "[bloodharness] changes detected, rebuilding..." >&2
+        cleanup
+        if (cd "$ROOT" && blood-0.0.25 build); then
+            echo "[bloodharness] rebuilt; restarting server" >&2
+        else
+            echo "[bloodharness] build failed; fix errors and save again" >&2
+        fi
+        if [ -x "$BIN" ]; then
+            start_server
+        fi
+    fi
+done
