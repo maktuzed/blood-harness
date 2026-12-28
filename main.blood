@@ -1,0 +1,921 @@
+/// blood-harness — ultra-minimal Blood agent harness.
+/// One bash tool, black/white server-rendered web UI, JSONL session log, skills and MCP.
+namespace blood_harness
+
+struct Config {
+    base_url: str,
+    api_key: str,
+    model: str,
+    session_path: str,
+    cwd: str,
+    port: u16,
+    bash_timeout_ms: u64,
+}
+
+struct ToolCallTurn {
+    id: str,
+    name: str,
+    arguments: str,
+    command: str,
+}
+
+struct ModelTurn {
+    content: str,
+    reasoning: str,
+    tool_calls: Vec<ToolCallTurn>,
+}
+
+struct BashOutput {
+    exit_code: i64,
+    stdout: str,
+    stderr: str,
+    timed_out: bool,
+}
+
+struct ModelResult {
+    ok: bool,
+    turn: ModelTurn,
+    error: str,
+}
+
+fn env_or(name: str, fallback: str) -> str needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(v) => if v.is_empty() { fallback } else { v },
+        .None => fallback,
+    }
+}
+
+fn parse_u64_or(s: str, fallback: u64) -> u64 {
+    std.num.parse_u64(s) catch {
+        std.Malformed | std.Overflow => fallback,
+    }
+}
+
+fn load_config() -> Config needs { std.sys.Env } {
+    let base = env_or("BLOOD_HARNESS_BASE_URL", env_or("OPENAI_BASE_URL", "https://api.openai.com/v1"))
+    let key = env_or("BLOOD_HARNESS_API_KEY", env_or("OPENAI_API_KEY", ""))
+    let model = env_or("BLOOD_HARNESS_MODEL", "gpt-4o-mini")
+    let session = env_or("BLOOD_HARNESS_SESSION", ".blood-harness/session.jsonl")
+    let cwd = env_or("BLOOD_HARNESS_CWD", "")
+    let port = parse_u64_or(env_or("BLOOD_HARNESS_PORT", "8787"), 8787).to_u16()
+    let bash_timeout = parse_u64_or(env_or("BLOOD_HARNESS_BASH_TIMEOUT_MS", "30000"), 30000)
+    Config {
+        base_url: base,
+        api_key: key,
+        model,
+        session_path: session,
+        cwd,
+        port,
+        bash_timeout_ms: bash_timeout,
+    }
+}
+
+fn join_url(base: str, path: str) -> str {
+    let out = base.clone()
+    if !out.ends_with("/") { out.push("/") }
+    out.push(path)
+    out
+}
+
+fn system_prompt() -> str {
+    "You are a minimal coding agent with one tool: bash. Use bash for files, tests and MCP servers. Skills live in ./skills/<name>/SKILL.md; read one with bash when it matches the task. Keep answers short."
+}
+
+fn json_str(s: str) -> str {
+    std.json.encode(s)
+}
+
+fn html_escape(s: str) -> str {
+    let out = ""
+    for c in s.chars() {
+        if c == 38 { out.push("&amp;") }
+        else if c == 60 { out.push("&lt;") }
+        else if c == 62 { out.push("&gt;") }
+        else if c == 34 { out.push("&quot;") }
+        else if c == 39 { out.push("&#39;") }
+        else { std.text.push_scalar(mut out, c) }
+    }
+    out
+}
+
+fn event_user(text: str) -> str {
+    "{\"kind\":\"user\",\"text\":${json_str(text)},\"reasoning\":\"\",\"tool_calls\":[],\"tool_call_id\":\"\",\"command\":\"\",\"exit_code\":0}"
+}
+
+fn event_assistant(turn: ModelTurn, base_id: u64) -> str {
+    let calls = "["
+    for i in 0..turn.tool_calls.len() {
+        if i > 0 { calls.push(",") }
+        let tc = turn.tool_calls[i]
+        let id = if tc.id.is_empty() { "call_${base_id + i}" } else { tc.id.clone() }
+        calls.push("{\"id\":${json_str(id)},\"name\":${json_str(tc.name)},\"arguments\":${json_str(tc.arguments)}}")
+    }
+    calls.push("]")
+    "{\"kind\":\"assistant\",\"text\":${json_str(turn.content)},\"reasoning\":${json_str(turn.reasoning)},\"tool_calls\":$calls,\"tool_call_id\":\"\",\"command\":\"\",\"exit_code\":0}"
+}
+
+fn event_tool(tool_call_id: str, command: str, output: str, exit_code: i64) -> str {
+    "{\"kind\":\"tool\",\"text\":${json_str(output)},\"reasoning\":\"\",\"tool_calls\":[],\"tool_call_id\":${json_str(tool_call_id)},\"command\":${json_str(command)},\"exit_code\":$exit_code}"
+}
+
+fn opt_field_str(line: str, key: str) -> Option<str> {
+    let bytes: [u8] = line
+    let c = std.json.Cursor.new(bytes)
+    try {
+        c.opt_str(key)?
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+fn event_str(line: str, key: str) -> str {
+    match opt_field_str(line, key) {
+        .Some(v) => v,
+        .None => "",
+    }
+}
+
+fn event_i64(line: str, key: str) -> i64 {
+    let bytes: [u8] = line
+    let c = std.json.Cursor.new(bytes)
+    let res = try {
+        c.opt_i64(key)?
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    match res {
+        .Some(v) => v,
+        .None => 0,
+    }
+}
+
+fn load_lines(path: str) -> Vec<str> needs { std.sys.Fs } {
+    let out = Vec.new()
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => return out,
+        std.Malformed { .. } => return out,
+    }
+    for line in text.lines() {
+        let trimmed = line.trim()
+        if !trimmed.is_empty() { out.push(line.clone()) }
+    }
+    out
+}
+
+fn save_lines(path: str, lines: Vec<str>) -> Result<(), str> needs { std.sys.Fs } {
+    let parent = std.path.parent(path) ?? ""
+    if !parent.is_empty() {
+        std.sys.Fs.make_dir_all(parent) catch {
+            std.sys.IoError { kind, path: p } => return .Err("cannot create ${p}: ${kind.message()}"),
+        }
+    }
+    let text = ""
+    for i in 0..lines.len() {
+        text.push(lines[i])
+        text.push("\n")
+    }
+    std.sys.write_text(path, text) catch {
+        std.sys.IoError { kind, path: p } => return .Err("cannot write ${p}: ${kind.message()}"),
+    }
+    .Ok(())
+}
+
+fn append_line(path: str, mut lines: Vec<str>, line: str) -> Result<(), str> needs { std.sys.Fs } {
+    lines.push(line.clone())
+    save_lines(path, lines)
+}
+
+fn reset_session(path: str) -> Result<(), str> needs { std.sys.Fs } {
+    save_lines(path, Vec.new())
+}
+
+fn event_to_message_json(line: str) -> str fails { std.json.Bad } {
+    let bytes: [u8] = line
+    let c = std.json.Cursor.new(bytes)
+    let kind_opt = c.opt_str("kind")?
+    let kind = kind_opt ?? ""
+    if kind == "user" {
+        let text_opt = c.opt_str("text")?
+        let text = text_opt ?? ""
+        return "{\"role\":\"user\",\"content\":${json_str(text)}}"
+    }
+    if kind == "tool" {
+        let text_opt = c.opt_str("text")?
+        let text = text_opt ?? ""
+        let id_opt = c.opt_str("tool_call_id")?
+        let id = id_opt ?? ""
+        return "{\"role\":\"tool\",\"tool_call_id\":${json_str(id)},\"content\":${json_str(text)}}"
+    }
+    if kind == "assistant" {
+        let text_opt = c.opt_str("text")?
+        let text = text_opt ?? ""
+        let reasoning_opt = c.opt_str("reasoning")?
+        let reasoning = reasoning_opt ?? ""
+        let calls_json = ""
+        let call_count: u64 = 0
+        let calls_opt = c.get_field("tool_calls")?
+        if calls_opt is .Some(bound_arr) {
+            let arr = bound_arr
+            calls_json = "["
+            loop {
+                let next = arr.next_elem()?
+                if next is .None { break }
+                if next is .Some(tc) {
+                    if call_count > 0 { calls_json.push(",") }
+                    let id_opt = tc.opt_str("id")?
+                    let id = id_opt ?? ""
+                    let name_opt = tc.opt_str("name")?
+                    let name = name_opt ?? "bash"
+                    let args_opt = tc.opt_str("arguments")?
+                    let args = args_opt ?? "{}"
+                    calls_json.push("{\"id\":${json_str(id)},\"type\":\"function\",\"function\":{\"name\":${json_str(name)},\"arguments\":${json_str(args)}}}")
+                    call_count += 1
+                }
+            }
+            calls_json.push("]")
+        }
+        let content_json = if text.is_empty() && call_count > 0 { "null" } else { json_str(text) }
+        let msg = "{\"role\":\"assistant\",\"content\":${content_json}"
+        if !reasoning.is_empty() {
+            msg.push(",\"reasoning_content\":${json_str(reasoning)}")
+        }
+        if call_count > 0 {
+            msg.push(",\"tool_calls\":$calls_json")
+        }
+        msg.push("}")
+        return msg
+    }
+    ""
+}
+
+fn model_request_body(cfg: Config, lines: Vec<str>) -> str fails { std.json.Bad } {
+    let messages = "[{\"role\":\"system\",\"content\":${json_str(system_prompt())}}"
+    for i in 0..lines.len() {
+        let msg = event_to_message_json(lines[i])?
+        if !msg.is_empty() {
+            messages.push(",")
+            messages.push(msg)
+        }
+    }
+    messages.push("]")
+    let tools = "[{\"type\":\"function\",\"function\":{\"name\":\"bash\",\"description\":\"Run a bash command and return stdout, stderr and exit code.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\",\"description\":\"The bash command to run.\"}},\"required\":[\"command\"]}}}]"
+    "{\"model\":${json_str(cfg.model)},\"messages\":$messages,\"tools\":$tools,\"tool_choice\":\"auto\"}"
+}
+
+fn command_from_arguments(args: str) -> str {
+    let bytes: [u8] = args
+    let c = std.json.Cursor.new(bytes)
+    let res = try {
+        c.opt_str("command")?
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    match res {
+        .Some(v) => v,
+        .None => "",
+    }
+}
+
+fn parse_model_turn(text: str) -> ModelTurn fails { std.json.Bad } {
+    let bytes: [u8] = text
+    let c = std.json.Cursor.new(bytes)
+    let choices = c.field("choices")?
+    let first = choices.index(0)?
+    let msg = first.field("message")?
+    let content_opt = msg.opt_str("content")?
+    let content = content_opt ?? ""
+    let reasoning_opt = msg.opt_str("reasoning_content")?
+    let reasoning = reasoning_opt ?? ""
+    let calls = Vec.new()
+    let calls_opt = msg.get_field("tool_calls")?
+    if calls_opt is .Some(bound_arr) {
+        let arr = bound_arr
+        loop {
+            let next = arr.next_elem()?
+            if next is .None { break }
+            if next is .Some(tc) {
+                let id_opt = tc.opt_str("id")?
+                let id = id_opt ?? ""
+                let func = tc.field("function")?
+                let name_opt = func.opt_str("name")?
+                let name = name_opt ?? "bash"
+                let args_opt = func.opt_str("arguments")?
+                let args = args_opt ?? "{}"
+                let cmd = command_from_arguments(args)
+                calls.push(ToolCallTurn { id, name, arguments: args, command: cmd })
+            }
+        }
+    }
+    ModelTurn { content, reasoning, tool_calls: calls }
+}
+
+fn model_request_error(cfg: Config, body: str) -> ModelResult needs { http.Client } {
+    let url = join_url(cfg.base_url, "chat/completions")
+    let req = http.ClientRequest.post(url)
+    let req = req.with_header("Content-Type", "application/json") catch {
+        err => return ModelResult { ok: false, turn: ModelTurn { content: "", reasoning: "", tool_calls: Vec.new() }, error: "invalid request header: ${std.text.show(err)}" },
+    }
+    let req = if cfg.api_key.is_empty() {
+        req
+    } else {
+        req.with_bearer(cfg.api_key) catch {
+            err => return ModelResult { ok: false, turn: ModelTurn { content: "", reasoning: "", tool_calls: Vec.new() }, error: "invalid API key header: ${std.text.show(err)}" },
+        }
+    }
+    let req = req.with_json_body(body)
+    let req = req.with_timeout(http.ClientTimeout { connect_ms: 10_000, headers_ms: 120_000, total_ms: 180_000, idle_ms: 30_000 })
+    let res = http.Client.execute(req) catch {
+        err => return ModelResult { ok: false, turn: ModelTurn { content: "", reasoning: "", tool_calls: Vec.new() }, error: "model request failed: ${std.text.show(err)}" },
+    }
+    let text = std.text.from_utf8_lossy(res.body.view_of())
+    if res.status < 200 || res.status >= 300 {
+        let snippet = if text.len() > 600 { text[..text.floor_char_boundary(600)].clone() } else { text.clone() }
+        return ModelResult { ok: false, turn: ModelTurn { content: "", reasoning: "", tool_calls: Vec.new() }, error: "model HTTP ${res.status}: $snippet" }
+    }
+    let turn = try {
+        parse_model_turn(text)?
+    } catch {
+        err => return ModelResult { ok: false, turn: ModelTurn { content: "", reasoning: "", tool_calls: Vec.new() }, error: "invalid model JSON: ${std.text.show(err)}" },
+    }
+    ModelResult { ok: true, turn, error: "" }
+}
+
+fn run_bash(command: str, timeout_ms: u64, cwd: str) -> BashOutput needs { std.sys.Process } {
+    let cmd = std.sys.command("bash")
+    cmd.args.push("-c")
+    cmd.args.push(command.clone())
+    if !cwd.is_empty() { cmd.cwd = cwd.clone() }
+    cmd.timeout_ns = timeout_ms * 1_000_000
+    let out = std.sys.Process.run_status(cmd) catch {
+        std.sys.IoError { kind, .. } => if kind is std.sys.IoKind.TimedOut {
+            return BashOutput { exit_code: 124, stdout: "", stderr: "command timed out", timed_out: true }
+        } else {
+            return BashOutput { exit_code: -1, stdout: "", stderr: "failed to run bash: ${kind.message()}", timed_out: false }
+        },
+    }
+    let code = match out.status {
+        .Code { code } => code.to_i64(),
+        .Signal { number } => 128 + number.to_i64(),
+        .Unknown => -1,
+    }
+    BashOutput { exit_code: code, stdout: out.stdout, stderr: out.stderr, timed_out: out.timed_out }
+}
+
+fn cap_text(s: str, max: u64) -> str {
+    if s.len() <= max { return s.clone() }
+    let end = s.floor_char_boundary(max)
+    "${s[..end]}\n...[truncated]"
+}
+
+fn bash_result_text(output: BashOutput) -> str {
+    let stdout = cap_text(output.stdout, 65536)
+    let stderr = cap_text(output.stderr, 16384)
+    "exit_code: ${output.exit_code}\ntimed_out: ${output.timed_out}\nstdout:\n${stdout}\nstderr:\n${stderr}"
+}
+
+fn run_agent(cfg: Config, mut lines: Vec<str>) -> Result<(), str> needs { std.sys.Fs, std.sys.Process, http.Client } {
+    let step: u64 = 0
+    loop {
+        if step >= 12 { return .Err("too many tool steps") }
+        let body = try {
+            model_request_body(cfg, lines)?
+        } catch {
+            std.json.Bad { .. } => return .Err("cannot build model request"),
+        }
+        let result = model_request_error(cfg, body)
+        if !result.ok { return .Err(result.error) }
+        let turn = result.turn
+        let base_id = lines.len() + 1
+        let assistant_line = event_assistant(turn, base_id)
+        match append_line(cfg.session_path, mut lines, assistant_line) {
+            .Err(e) => return .Err(e),
+            .Ok(_) => (),
+        }
+        if turn.tool_calls.len() == 0 {
+            return .Ok(())
+        }
+        for i in 0..turn.tool_calls.len() {
+            let tc = turn.tool_calls[i]
+            let id = if tc.id.is_empty() { "call_${base_id + i}" } else { tc.id.clone() }
+            let out = run_bash(tc.command, cfg.bash_timeout_ms, cfg.cwd)
+            let out_text = bash_result_text(out)
+            let tool_line = event_tool(id, tc.command, out_text, out.exit_code)
+            match append_line(cfg.session_path, mut lines, tool_line) {
+                .Err(e) => return .Err(e),
+                .Ok(_) => (),
+            }
+        }
+        step += 1
+    }
+    .Ok(())
+}
+
+const PAGE_STYLE: str = "*{box-sizing:border-box}body{margin:0 auto;max-width:920px;padding:24px;background:#fff;color:#000;font:15px/1.5 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}header{display:flex;justify-content:space-between;align-items:center;border-bottom:1px solid #000;margin-bottom:24px;padding-bottom:12px}h1{font-size:15px;margin:0;letter-spacing:.12em;text-transform:uppercase}article{border:1px solid #000;padding:12px;margin:0 0 12px}article.user{background:#000;color:#fff}article.user .label,article.user pre{color:#fff}.label{font-size:11px;text-transform:uppercase;letter-spacing:.12em;display:block;margin-bottom:6px}pre{white-space:pre-wrap;word-break:break-word;margin:0}details.tool{border:1px dashed #000;padding:8px 12px;margin:0 0 12px}summary{cursor:pointer}details.tool pre{max-height:420px;overflow:auto;margin-top:8px}header form{margin:0}header button{padding:4px 10px;font-size:11px}form.composer{display:flex;gap:8px;margin-top:16px;align-items:stretch}textarea{flex:1;min-height:96px;padding:10px;border:1px solid #000;background:#fff;color:#000;font:inherit;resize:vertical}button{padding:10px 16px;border:1px solid #000;background:#000;color:#fff;font:inherit;cursor:pointer}.error{border:1px solid #000;border-left:8px solid #000;padding:10px 12px;margin:0 0 12px;white-space:pre-wrap}.empty{border:1px dashed #000;padding:12px;margin:0 0 12px;opacity:.65}@media (prefers-color-scheme:dark){body{background:#000;color:#fff}header{border-color:#fff}article{border-color:#fff}article.user{background:#fff;color:#000}article.user .label,article.user pre{color:#000}details.tool{border-color:#fff}textarea{background:#000;color:#fff;border-color:#fff}button{background:#fff;color:#000;border-color:#fff}}"
+
+fn render_event(line: str) -> str {
+    let kind = event_str(line, "kind")
+    let text = event_str(line, "text")
+    if kind == "user" {
+        return "<article class=\"user\"><span class=\"label\">you</span><pre>${html_escape(text)}</pre></article>"
+    }
+    if kind == "assistant" {
+        if text.is_empty() { return "" }
+        return "<article class=\"assistant\"><span class=\"label\">assistant</span><pre>${html_escape(text)}</pre></article>"
+    }
+    if kind == "tool" {
+        let command = event_str(line, "command")
+        let code = event_i64(line, "exit_code")
+        return "<details class=\"tool\" open><summary>bash · exit $code · ${html_escape(command)}</summary><pre>${html_escape(command)}</pre><pre>${html_escape(text)}</pre></details>"
+    }
+    ""
+}
+
+fn render_page(cfg: Config, lines: Vec<str>, error: str) -> str {
+    let body = ""
+    if lines.len() == 0 {
+        body.push("<div class=\"empty\">No messages yet. Ask the model to do something with bash.</div>")
+    }
+    for i in 0..lines.len() {
+        body.push(render_event(lines[i]))
+    }
+    let error_html = if error.is_empty() { "" } else { "<div class=\"error\">${html_escape(error)}</div>" }
+    let model = html_escape(cfg.model)
+    return "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n<title>blood-harness</title>\n<style>${PAGE_STYLE}</style>\n</head>\n<body>\n<header><h1>blood-harness · $model</h1><form method=\"post\" action=\"/reset\"><button type=\"submit\">new</button></form></header>\n<main>\n$error_html$body\n</main>\n<form class=\"composer\" method=\"post\" action=\"/\"><textarea name=\"message\" required autofocus placeholder=\"ask the model...\"></textarea><button type=\"submit\">send</button></form>\n</body>\n</html>\n"
+}
+
+fn html_response(move page: str) -> http.Response {
+    http.Response.text(200, move page).with_content_type("text/html; charset=utf-8")
+}
+
+fn redirect_home() -> http.Response {
+    http.Response.empty(303).with_header("Location", "/")
+}
+
+fn handle_post(req: http.Request, cfg: Config) -> http.Response needs { std.sys.Fs, std.sys.Process, http.Client } {
+    let body = std.text.from_utf8_slice(req.body_bytes()) catch {
+        std.Malformed { .. } => return http.Response.text(400, "bad form body"),
+    }
+    let pairs = http.Form.parse(body)
+    let message_opt = http.Form.get_cloned(pairs, "message")
+    let message = message_opt ?? ""
+    let msg = message.trim()
+    if msg.is_empty() { return redirect_home() }
+    let lines = load_lines(cfg.session_path)
+    let user_line = event_user(msg)
+    match append_line(cfg.session_path, mut lines, user_line) {
+        .Err(e) => return html_response(move render_page(cfg, lines, e)),
+        .Ok(_) => (),
+    }
+    match run_agent(cfg, mut lines) {
+        .Err(e) => html_response(move render_page(cfg, lines, e)),
+        .Ok(_) => redirect_home(),
+    }
+}
+
+fn handle_get(cfg: Config) -> http.Response needs { std.sys.Fs } {
+    let lines = load_lines(cfg.session_path)
+    let page = render_page(cfg, lines, "")
+    html_response(move page)
+}
+
+layer HarnessApp: http.App needs { std.sys.Fs, std.sys.Env, std.sys.Process, http.Client } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(http.Method.Get, "/", 0)?
+        b.add(http.Method.Post, "/", 1)?
+        b.add(http.Method.Post, "/reset", 2)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(res) { return res }
+        let cfg = load_config()
+        match req.route_id() {
+            0 => handle_get(cfg),
+            1 => handle_post(req, cfg),
+            2 => {
+                match reset_session(cfg.session_path) {
+                    .Err(e) => html_response(move render_page(cfg, Vec.new(), e)),
+                    .Ok(_) => redirect_home(),
+                }
+            }
+            _ => http.Response.empty(404),
+        }
+    }
+}
+
+fn serve_web() -> u8 needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    let cfg = load_config()
+    let client_cfg = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+    provide { http.DnsLookup, http.ClientFetch(client_cfg), HarnessApp } {
+        let code = http.serve(cfg.port) catch {
+            std.sys.IoError { kind, path } => {
+                std.sys.Stdio.eprintln("blood-harness: serve failed on ${path}: ${kind.message()}")
+                return 1
+            },
+            _ => {
+                std.sys.Stdio.eprintln("blood-harness: route conflict")
+                return 1
+            },
+        }
+        let _ = code
+        0
+    }
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct BashArgs {
+    command: str,
+    timeout_ms: Option<u64> = .None,
+}
+
+fn mcp_tool_schema() -> str {
+    r#"{"type":"object","properties":{"command":{"type":"string","description":"Bash command to execute."},"timeout_ms":{"type":"integer","description":"Optional timeout in milliseconds."}},"required":["command"]}"#
+}
+
+fn mcp_serve() -> u8 needs { std.sys.Stdio, std.sys.Process, std.sys.Env } {
+    let cfg = load_config()
+    try {
+        let schema = mcp.Schema.parse(mcp_tool_schema())?
+        let tool = mcp.Tool.new("bash", "Run a bash command and return exit_code, timed_out, stdout and stderr.", move schema)
+        let catalog = mcp.Catalog.new(tools: [tool])?
+        let session = mcp.Session.new(mcp.Session.Config.new("blood-harness", "0.1.0"), move catalog)?
+        let runner = mcp.stdio.Runner.new()
+        while runner.next(mut session)? is .Some(event) {
+            match move event {
+                .CallTool(call) => {
+                    let out = match try call.decode<BashArgs>() {
+                        .Ok(args) => {
+                            let timeout = match args.timeout_ms {
+                                .Some(v) => v,
+                                .None => cfg.bash_timeout_ms,
+                            }
+                            let result = run_bash(args.command, timeout, cfg.cwd)
+                            let text = bash_result_text(result)
+                            mcp.Tool.Result.text(move text)
+                        }
+                        .Err(bad) => mcp.Tool.Result.error(bad.format()),
+                    }
+                    let _ = session.reply_tool(call.id, move out)
+                }
+                _ => (),
+            }
+        }
+        0
+    } catch {
+        mcp.Error { message, .. } => {
+            std.sys.Stdio.eprintln("blood-harness mcp: $message")
+            1
+        }
+        mcp.stdio.Error { message, .. } => {
+            std.sys.Stdio.eprintln("blood-harness mcp: $message")
+            1
+        }
+    }
+}
+
+fn list_skills(root: str) -> Vec<str> needs { std.sys.Fs } {
+    let out = Vec.new()
+    let base = if root.is_empty() { "skills" } else { root }
+    let entries = std.sys.Fs.list(base) catch {
+        std.sys.IoError { .. } => return out,
+    }
+    for entry in entries {
+        if entry.kind is std.sys.FileKind.Dir {
+            let p = "${base}/${entry.name}/SKILL.md"
+            let exists = std.sys.Fs.exists(p) catch { std.sys.IoError { .. } => false }
+            if exists { out.push("${entry.name}\t$p") }
+        }
+    }
+    out
+}
+
+fn skills_cmd(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let root = if args.len() > 1 { args[1].clone() } else { "skills" }
+    for line in list_skills(root) {
+        std.sys.Stdio.write_out("${line}\n") catch {
+            std.sys.IoError { .. } => return 1,
+        }
+    }
+    0
+}
+
+fn print_help() -> Result<(), str> needs { std.sys.Stdio } {
+    let text = "blood-harness — minimal Blood agent harness\n\nUsage:\n  blood-harness [serve]      serve the black/white web UI (BLOOD_HARNESS_PORT, default 8787)\n  blood-harness mcp          run the MCP stdio server exposing the single bash tool\n  blood-harness skills [dir] list skills/<name>/SKILL.md\n  blood-harness mcp-client list <program> [args...]   list tools of an MCP stdio server\n  blood-harness mcp-client call <tool> <json> <program> [args...]  call an MCP tool\n  blood-harness help         show this help\n\nEnvironment:\n  BLOOD_HARNESS_BASE_URL     OpenAI-compatible base URL (default https://api.openai.com/v1)\n  BLOOD_HARNESS_API_KEY      API key (fallback OPENAI_API_KEY)\n  BLOOD_HARNESS_MODEL        model id (default gpt-4o-mini)\n  BLOOD_HARNESS_SESSION      JSONL session path (default .blood-harness/session.jsonl)\n  BLOOD_HARNESS_CWD          bash working directory\n  BLOOD_HARNESS_PORT         web UI port (default 8787)\n  BLOOD_HARNESS_BASH_TIMEOUT_MS  bash timeout in ms (default 30000)\n"
+    std.sys.Stdio.write_out(text) catch {
+        std.sys.IoError { kind, .. } => return .Err(kind.message()),
+    }
+    .Ok(())
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let mode = if args.len() > 0 { args[0].clone() } else { "serve" }
+        if mode == "help" || mode == "--help" || mode == "-h" {
+            match print_help() {
+                .Ok(_) => return 0,
+                .Err(e) => {
+                    std.sys.Stdio.eprintln("blood-harness: cannot print help: $e")
+                    return 1
+                }
+            }
+        }
+        if mode == "mcp" {
+            return mcp_serve()
+        }
+        if mode == "skills" {
+            return skills_cmd(args)
+        }
+        if mode == "mcp-client" {
+            return mcp_client_cmd(args)
+        }
+        if mode == "serve" {
+            return serve_web()
+        }
+        std.sys.Stdio.eprintln("blood-harness: unknown command $mode (try help)")
+        return 2
+    }
+    0
+}
+
+
+fn write_child_line(mut child: std.sys.IoChild, line: str) -> Result<(), str> {
+    let data = "${line}\n"
+    child.write_all(data) catch {
+        std.sys.IoError { kind, .. } => return .Err("write to MCP server failed: ${kind.message()}"),
+    }
+    .Ok(())
+}
+
+fn read_child_line(mut child: std.sys.IoChild) -> Result<str, str> {
+    let buf = std.bytes.Bytes.new()
+    let attempts: u64 = 0
+    loop {
+        if attempts > 300 { return .Err("timed out waiting for MCP server") }
+        let read_opt: std.Option<u64> = try {
+            std.Option.Some(child.read_stdout_within(mut buf, 100_000_000)?)
+        } catch {
+            std.sys.IoError { kind, .. } => if kind is std.sys.IoKind.TimedOut {
+                std.Option.None
+            } else {
+                return .Err("read from MCP server failed: ${kind.message()}")
+            },
+        }
+        attempts += 1
+        if read_opt is .None { continue }
+        let n = read_opt ?? 0
+        if n == 0 { return .Err("MCP server closed stdout") }
+        let view = buf.view_of()
+        let idx: u64 = 0
+        let found = false
+        for i in 0..view.len() {
+            if !found && view[i] == '\n' {
+                idx = i
+                found = true
+            }
+        }
+        if found {
+            let line = buf.to_str_range(0, idx) catch {
+                std.Malformed { .. } => return .Err("MCP server wrote invalid UTF-8"),
+            }
+            return .Ok(line)
+        }
+    }
+    .Err("unreachable")
+}
+
+fn response_id(line: str) -> Option<i64> {
+    let bytes: [u8] = line
+    let c = std.json.Cursor.new(bytes)
+    try {
+        c.opt_i64("id")?
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+fn response_result(line: str) -> Result<str, str> {
+    let bytes: [u8] = line
+    let c = std.json.Cursor.new(bytes)
+    let err_opt = try {
+        c.opt_field("error")?
+    } catch {
+        std.json.Bad { .. } => return .Err("MCP server wrote invalid JSON"),
+    }
+    if err_opt is .Some(err_cursor) {
+        let raw = try {
+            err_cursor.raw()?
+        } catch {
+            std.json.Bad { .. } => return .Err("MCP server wrote invalid error JSON"),
+        }
+        return .Err("MCP error: ${std.text.from_utf8_lossy(raw)}")
+    }
+    let res = try {
+        c.field("result")?
+    } catch {
+        std.json.Bad { .. } => return .Err("MCP response has no result"),
+    }
+    let raw = try {
+        res.raw()?
+    } catch {
+        std.json.Bad { .. } => return .Err("MCP server wrote invalid result JSON"),
+    }
+    let text = try {
+        std.text.from_utf8_slice(raw)?
+    } catch {
+        std.Malformed { .. } => return .Err("MCP result is not UTF-8"),
+    }
+    .Ok(text)
+}
+
+fn read_response_for(mut child: std.sys.IoChild, expected_id: i64) -> Result<str, str> {
+    let tries: u64 = 0
+    loop {
+        if tries > 200 { return .Err("timed out waiting for MCP response") }
+        let line = match read_child_line(mut child) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e),
+        }
+        tries += 1
+        if line.trim().is_empty() { continue }
+        match response_id(line) {
+            .Some(id) => if id == expected_id { return response_result(line) },
+            .None => (),
+        }
+    }
+    .Err("unreachable")
+}
+
+fn mcp_client_session(mut child: std.sys.IoChild, kind: str, tool: str, tool_args: str) -> Result<str, str> {
+    let init_line = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"blood-harness\",\"version\":\"0.1.0\"}}}"
+    match write_child_line(mut child, init_line) {
+        .Err(e) => return .Err(e),
+        .Ok(_) => (),
+    }
+    match read_response_for(mut child, 1) {
+        .Err(e) => return .Err(e),
+        .Ok(_) => (),
+    }
+    match write_child_line(mut child, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}") {
+        .Err(e) => return .Err(e),
+        .Ok(_) => (),
+    }
+    let request = if kind == "list" {
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{}}"
+    } else {
+        let args_json = if tool_args.is_empty() { "{}" } else { tool_args }
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":${json_str(tool)},\"arguments\":$args_json}}"
+    }
+    match write_child_line(mut child, request) {
+        .Err(e) => return .Err(e),
+        .Ok(_) => (),
+    }
+    read_response_for(mut child, 2)
+}
+
+fn mcp_client_run(argv: Vec<str>, kind: str, tool: str, tool_args: str) -> Result<str, str> needs { std.sys.Process } {
+    if argv.len() == 0 { return .Err("missing MCP server command") }
+    let cmd = std.sys.command(argv[0])
+    for i in 1..argv.len() {
+        cmd.args.push(argv[i].clone())
+    }
+    cmd.timeout_ns = 60_000_000_000
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped()) catch {
+        std.sys.IoError { kind: spawn_kind, path } => return .Err("cannot start ${path}: ${spawn_kind.message()}"),
+    }
+    let result = mcp_client_session(mut child, kind, tool, tool_args)
+    child.abort()
+    result
+}
+
+fn mcp_client_cmd(args: Vec<str>) -> u8 needs { std.sys.Process, std.sys.Stdio } {
+    if args.len() >= 2 && args[1] == "list" {
+        let argv = Vec.new()
+        for i in 2..args.len() { argv.push(args[i].clone()) }
+        match mcp_client_run(argv, "list", "", "") {
+            .Ok(v) => {
+                std.sys.Stdio.write_out("${v}\n") catch { std.sys.IoError { .. } => return 1 }
+                0
+            }
+            .Err(e) => {
+                std.sys.Stdio.eprintln("blood-harness mcp-client: $e")
+                1
+            }
+        }
+    } else if args.len() >= 5 && args[1] == "call" {
+        let tool = args[2].clone()
+        let tool_args = args[3].clone()
+        let argv = Vec.new()
+        for i in 4..args.len() { argv.push(args[i].clone()) }
+        match mcp_client_run(argv, "call", tool, tool_args) {
+            .Ok(v) => {
+                std.sys.Stdio.write_out("${v}\n") catch { std.sys.IoError { .. } => return 1 }
+                0
+            }
+            .Err(e) => {
+                std.sys.Stdio.eprintln("blood-harness mcp-client: $e")
+                1
+            }
+        }
+    } else {
+        std.sys.Stdio.eprintln("usage: blood-harness mcp-client list <program> [args...]\n       blood-harness mcp-client call <tool> <json-args> <program> [args...]")
+        2
+    }
+}
+
+test "html_escape handles markup" {
+    assert html_escape("<b>&\"x\"</b>") == "&lt;b&gt;&amp;&quot;x&quot;&lt;/b&gt;"
+    assert html_escape("ok") == "ok"
+}
+
+test "json roundtrip session event" {
+    let line = event_user("hello \"world\"\nnext")
+    assert event_str(line, "kind") == "user"
+    assert event_str(line, "text") == "hello \"world\"\nnext"
+    let msg = event_to_message_json(line) catch { err => fail err }
+    assert msg.contains("\"role\":\"user\"")
+    assert msg.contains("hello")
+}
+
+test "model request includes system, history and bash tool" {
+    let cfg = Config {
+        base_url: "http://127.0.0.1:16000/v1",
+        api_key: "",
+        model: "test-model",
+        session_path: "/tmp/does-not-matter",
+        cwd: "",
+        port: 8787,
+        bash_timeout_ms: 30000,
+    }
+    let lines = Vec.new()
+    lines.push(event_user("run pwd"))
+    let body = model_request_body(cfg, lines) catch { err => fail err }
+    assert body.contains("\"model\":\"test-model\"")
+    assert body.contains("\"name\":\"bash\"")
+    assert body.contains("run pwd")
+}
+
+test "parses model turn with bash tool call" {
+    let raw = r#"{"choices":[{"message":{"role":"assistant","content":"running","reasoning_content":"think","tool_calls":[{"id":"call_1","type":"function","function":{"name":"bash","arguments":"{\"command\":\"echo hi\"}"}}]}}]}"#
+    let turn = parse_model_turn(raw) catch { err => fail err }
+    assert turn.content == "running"
+    assert turn.reasoning == "think"
+    assert turn.tool_calls.len() == 1
+    assert turn.tool_calls[0].command == "echo hi"
+    let line = event_assistant(turn, 1)
+    assert event_str(line, "kind") == "assistant"
+}
+
+test "parses plain answer" {
+    let raw = r#"{"choices":[{"message":{"role":"assistant","content":"done"}}]}"#
+    let turn = parse_model_turn(raw) catch { err => fail err }
+    assert turn.content == "done"
+    assert turn.tool_calls.len() == 0
+}
+
+test "render page is server rendered black and white only" {
+    let cfg = Config {
+        base_url: "http://x",
+        api_key: "",
+        model: "m",
+        session_path: "/tmp/s",
+        cwd: "",
+        port: 8787,
+        bash_timeout_ms: 1000,
+    }
+    let lines = Vec.new()
+    lines.push(event_user("<hi>"))
+    let page = render_page(cfg, lines, "")
+    assert page.contains("<!doctype html>")
+    assert page.contains("&lt;hi&gt;")
+    assert page.contains("method=\"post\"")
+    assert !page.contains("<script")
+}
+
+test "list skills finds SKILL.md" {
+    provide { std.sys.Host } {
+        let dir = "/tmp/blood-harness-test-skills"
+        std.sys.Fs.make_dir_all("${dir}/skills/demo") catch { err => fail err }
+        std.sys.write_text("${dir}/skills/demo/SKILL.md", "# demo") catch { err => fail err }
+        let found = list_skills("${dir}/skills")
+        assert found.len() == 1
+        assert found[0].contains("demo")
+    }
+}
+test "run_bash captures stdout stderr and exit code" {
+    provide { std.sys.Host } {
+        let out = run_bash("printf hi; printf err >&2; exit 3", 5000, "")
+        assert out.exit_code == 3
+        assert !out.timed_out
+        assert out.stdout == "hi"
+        assert out.stderr == "err"
+    }
+}
+
+test "run_bash reports timeout" {
+    provide { std.sys.Host } {
+        let out = run_bash("sleep 2", 100, "")
+        assert out.timed_out
+        assert out.exit_code == 124
+    }
+}

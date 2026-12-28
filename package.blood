@@ -1,0 +1,15 @@
+Package {
+    name: "blood_harness"
+    version: "0.1.0"
+    entry: "blood_harness.main"
+    unloaded: ["skills/**"]
+    deps: [
+        Dep { name: "mcp.stdio", source: .Blood, caps: [.Stdio] },
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] },
+    ]
+    grants: [
+        Grant { via: ["http", "schedule"], caps: [.Clock] },
+        Grant { via: ["http", "tls"], caps: [.Fs] },
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] },
+    ]
+}
