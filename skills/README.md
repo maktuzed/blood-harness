@@ -14,7 +14,7 @@ List them with:
 
 ## Included skills
 
-- [`blood/`](blood/SKILL.md) — upstream Blood language, package, error and trap reference, vendored from <https://github.com/anomalyco/blood/tree/dev/skills/blood> (branch `dev`, v0.0.25 snapshot), including `references/` and `examples/`. This is the canonical syntax reference for this repository. `skills/**` is excluded from compilation via `unloaded` in `package.blood`.
+- [`blood/`](blood/SKILL.md) — upstream Blood language, package, error and trap reference, vendored from <https://github.com/anomalyco/blood/tree/dev/skills/blood> (branch `dev`, v0.0.26 snapshot), including `references/` and `examples/`. This is the canonical syntax reference for this repository. `skills/**` is excluded from compilation via `unloaded` in `package.blood`.
 - The same skill is also shipped in the [pi-kit](https://github.com/maktuzed/pi-kit) Pi package (`maktuzed/pi-kit`, directory `blood/`).
 
 ## Adding a skill
